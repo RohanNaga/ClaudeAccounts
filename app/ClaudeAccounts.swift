@@ -2346,7 +2346,8 @@ enum Diagnostics {
         /// The held seat's run of readings: reading full or not, and since when.
         var heldRun: HeldRun?
     }
-    struct HeldRun: Equatable { var full: Bool; var since: Date? }
+    /// A held seat found signed out has no run: it is logged once, as signed out.
+    struct HeldRun: Equatable { var full: Bool; var since: Date?; var signedOut = false }
 
     /// Past this size the file moves to diagnostics.1.jsonl, so it holds at least the last few
     /// weeks of a heavy user's events and never grows without bound.
@@ -2363,7 +2364,7 @@ enum Diagnostics {
         }
         if before?.decision != after.decision { out.append((.decision, ["state": after.decision])) }
         if let run = after.heldRun, before?.heldRun != run {
-            out.append((.meters, ["row": after.hold ?? NSNull(), "full": run.full,
+            out.append((.meters, ["row": after.hold ?? NSNull(), "full": run.full, "signedOut": run.signedOut,
                                   "since": run.since.map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()]))
         }
         return out
@@ -2376,7 +2377,9 @@ enum Diagnostics {
             : f.hold.map { $0.settled(at: now) ? "settled" : "settling" } ?? "holdingNothing"
         snap.hold = f.hold.map { h in rows.firstIndex(of: h.seat) ?? -1 }
         snap.seats = seats.map { stateName($0.state) }
-        snap.heldRun = f.hold.flatMap { f.meters[$0.seat] }.map { HeldRun(full: $0.showsFull, since: $0.runSince) }
+        snap.heldRun = f.hold.flatMap { f.meters[$0.seat] }.map {
+            $0.signedOut ? HeldRun(full: false, since: nil, signedOut: true) : HeldRun(full: $0.showsFull, since: $0.runSince)
+        }
         switch decision {
         case .none: snap.decision = "none"
         case .switchTo: snap.decision = "switch"

@@ -79,6 +79,9 @@ let menuTruthScenarios: [Scenario] = [
         h.claude.logLimitStop("local_one", seatReadsFull: false)
         await h.pass(5 * 60)
         h.check(h.notice.first == line, "while the chat waits, the line stays: \(h.notice)")
+        let signedOutLines = ((try? String(contentsOf: Diagnostics.url, encoding: .utf8)) ?? "")
+            .split(separator: "\n").filter { $0.contains("\"kind\":\"meters\"") && $0.contains("\"signedOut\":true") }
+        h.check(signedOutLines.count == 1, "the diagnostics file says once that the seat in use is signed out, not at every read: \(signedOutLines)")
 
         // Signed in again, Alpha reads full and the chat Claude stopped moves on.
         h.usage.set(A, fiveHour: 100, resetsAt: h.now.addingTimeInterval(2 * 3600))
