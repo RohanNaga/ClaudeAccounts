@@ -25,7 +25,6 @@ private enum Spec {
     /// A relaunched hold settles for 60 s before the decision may act on it.
     static let settle: TimeInterval = 60
     static let confirmWait: TimeInterval = 3 * 60
-    static let setUpConfirmWait: TimeInterval = 10 * 60
     /// How late past a deadline the app may act: its confirm loop looks once a second, its tick every few.
     static let slack: TimeInterval = 10
 }
@@ -258,8 +257,9 @@ let gapScenarios: [Scenario] = [
         h.check(!h.resumed("local_two"), "the idle chat got nothing: \(h.claude.sent)")
     },
 
-    // 11. Section 7 row 2 and section 5 confirmWait: Set Up where nobody signs in.
-    Scenario(pair: "(Set Up on T, nobody signs in)", model: "7: a 10 min timeout rolls back; 5 confirmWait: 10 min for Set Up") { h in
+    // 11. Section 7 row 2: Set Up where nobody signs in. A switch the person started is theirs once
+    // Claude opens (Rohan, 2026-12-01): nothing waits on their sign-in and nothing goes back.
+    Scenario(pair: "(Set Up on T, nobody signs in)", model: "7: Set Up ends once Claude opens at its sign-in page, with \"Sign in to <T> in Claude.\"; a switch by hand never quits Claude to go back") { h in
         try? h.rows([("Alpha", A), ("Beta", B)])
         try? await h.savedLogin("Alpha", A)
         h.claude.addChat("local_one", in: A, lastActivity: h.now)
@@ -267,35 +267,35 @@ let gapScenarios: [Scenario] = [
         h.check(h.action("Beta") == .setUp, "setup: Beta has Set Up: \(String(describing: h.action("Beta")))")
         let lines = Lines()
         h.click("Beta")
-        await h.run(until: { lines.note(h); return h.launches >= 1 && lines.has("Sign in to Beta in Claude.") }, limit: 300)
+        await h.run(until: { lines.note(h); return h.launches >= 1 && !h.switchInFlight }, limit: 300)
         h.check(lines.has("Sign in to Beta in Claude."), "the notice asks for the sign-in: \(lines.seen)")
-        await h.run(until: { lines.note(h); return h.quits >= 2 }, limit: Spec.setUpConfirmWait * 2)
-        let waited = gap(h.claude.at("launch").first, h.claude.at("quit").dropFirst().first)
-        h.check(waited.map { $0 >= Spec.setUpConfirmWait && $0 <= Spec.setUpConfirmWait + Spec.slack } == true,
-                "Set Up waits 10 min for the sign-in, then rolls back: rollback quit \(waited.map { "\(Int($0)) s" } ?? "never") after the launch")
-        await runToEnd(h, lines, limit: 900)
-        h.check(h.claude.held == A && h.claude.chats(in: A).contains("local_one"), "back on Alpha with its chat: \(String(describing: h.claude.held)), \(h.claude.actions)")
-        h.check(lines.has("Back on Alpha."), "the row says it is back on Alpha: \(lines.seen)")
+        h.check(h.state("Beta") == .needsSignIn && !h.notice.contains { $0.hasPrefix("Switching") },
+                "nothing spins while the person signs in: Beta \(String(describing: h.state("Beta"))), \(h.notice)")
+        await h.run(until: { lines.note(h); return h.quits >= 2 }, limit: 20 * 60)
+        h.check(h.quits == 1 && h.launches == 1, "Claude is left at its sign-in page, never quit to go back: \(h.claude.actions)")
+        h.check(h.claude.pids().count == 1 && h.claude.held == nil, "Claude still waits for the sign-in: holds \(String(describing: h.claude.held))")
+        h.check(h.claude.chats(in: B).contains("local_one"), "the chat waits in Beta's folder for the sign-in: \(h.claude.chats(in: B))")
+        h.check(!lines.has("Back on"), "nothing says it went back: \(lines.seen)")
         h.check(h.state("Beta") == .needsSignIn && h.hasSavedLogin(A), "Beta still Needs sign-in, Alpha's saved login intact: \(String(describing: h.state("Beta")))")
-        h.check(Limits.setUpConfirmWait == Spec.setUpConfirmWait, "setUpConfirmWait is 10 min: \(Limits.setUpConfirmWait) s")
     },
 
-    // 12. Section 5 confirmWait: a switch whose target Claude does not name within 3 min.
-    Scenario(pair: "(Switch, Claude names the target too late)", model: "5 confirmWait: 3 min after launch; 6.6: confirmWait passes, roll back") { h in
+    // 12. Section 5 confirmWait: a switch by hand whose target Claude does not name within 3 min.
+    Scenario(pair: "(Switch, Claude names the target too late)", model: "5 confirmWait: 3 min after launch; 6.6: a switch by hand then ends where Claude is, with the reason, and never goes back") { h in
         await h.standard()
-        // Claude would name Beta 400 s after it opens: past the wait, so the switch must roll back first.
+        // Claude names Beta 400 s after it opens: past the wait.
         h.claude.nameAfter = 400
         let lines = Lines()
         h.click("Beta")
-        await h.run(until: { lines.note(h); return h.quits >= 2 }, limit: 1200)
-        let waited = gap(h.claude.at("launch").first, h.claude.at("quit").dropFirst().first)
-        h.check(waited.map { $0 >= Spec.confirmWait && $0 <= Spec.confirmWait + Spec.slack } == true,
-                "the switch waits 3 min for Claude to name Beta, then rolls back: rollback quit \(waited.map { "\(Int($0)) s" } ?? "never") after the launch")
-        await runToEnd(h, lines, limit: 1200)
-        h.check(h.claude.held == A && h.claude.chats(in: A).contains("local_one"), "back on Alpha with its chat: \(String(describing: h.claude.held)), \(h.claude.actions)")
-        // No Named line within 3 min is also section 8's shape miss; spec 11 still gives the notice
-        // to the rollback's reason, a failure the person must act on.
-        h.check(lines.has("Beta didn't open in time. Back on Alpha."), "the row says why it went back: \(lines.seen)")
+        await h.run(until: { lines.note(h); return h.launches >= 1 && !h.switchInFlight }, limit: 1200)
+        let ended = gap(h.claude.at("launch").first, h.now)
+        h.check(ended.map { $0 >= Spec.confirmWait && $0 <= Spec.confirmWait + Spec.slack } == true,
+                "the switch waits 3 min for Claude to name Beta, then ends: \(ended.map { "\(Int($0)) s" } ?? "never") after the launch")
+        h.check(lines.has("Beta didn't open in time."), "the line says why: \(lines.seen)")
+        await h.run(until: { lines.note(h); return h.state("Beta") == .inUse }, limit: 600)
+        h.check(h.quits == 1 && h.launches == 1, "Claude was never quit to go back: \(h.claude.actions)")
+        h.check(h.claude.held == B && h.state("Beta") == .inUse && h.claude.chats(in: B).contains("local_one"),
+                "Claude names Beta late and Beta is In use with its chat: \(String(describing: h.claude.held)), \(h.notice)")
+        h.check(!lines.has("Back on"), "nothing says it went back: \(lines.seen)")
         h.check(Limits.confirmWait == Spec.confirmWait, "confirmWait is 3 min: \(Limits.confirmWait) s")
     },
 
@@ -324,10 +324,11 @@ let gapScenarios: [Scenario] = [
     },
 
     // 14. Section 7, sleep then wake: an expired confirm first checks the log.
+    // A switch by hand is done at the Named line, so only an automatic one waits for its hold to settle.
     Scenario(pair: "(Confirm, the Mac sleeps past the wait)", model: "7: waits are measured against the facts; an expired confirm first checks the log") { h in
         await h.standard()
-        h.click("Beta")
-        await h.run(until: { h.launches == 1 }, limit: 300)
+        h.claude.logLimitStop("local_one", seatReadsFull: true)
+        await h.run(until: { h.launches == 1 }, limit: 20 * 60)
         // Claude names Beta 3 s after it opens; the Mac sleeps 10 s in, for 20 min, past the 3 min wait.
         await h.pass(10)
         h.check(h.claude.held == B && h.switchInFlight, "setup: Claude named Beta and the confirm is waiting: \(String(describing: h.claude.held))")
@@ -554,7 +555,8 @@ let gapScenarios: [Scenario] = [
             return false
         }, limit: 10 * 60)
         h.check(h.claude.held == B && h.claude.chats(in: B).contains("local_one"), "the switch went to Beta with the chat: \(String(describing: h.claude.held)), \(h.claude.actions)")
-        h.check(namedB.map { n in sentAt.map { $0 >= n.addingTimeInterval(Spec.settle - 5) } ?? false } ?? false,
+        // A switch by hand confirms at the Named line (Rohan, 2026-12-01).
+        h.check(namedB.map { n in sentAt.map { $0 >= n } ?? false } ?? false,
                 "nothing typed before Beta's confirm: typed \(secs(namedB, sentAt)) after Claude named Beta, \(h.claude.actions)")
         h.check(h.claude.sent == ["local_one resume"], "the chat gets exactly one resume: typed \(h.claude.sent)")
         await h.pass(35 * 60)

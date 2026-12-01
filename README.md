@@ -59,12 +59,14 @@ you to open Claude and sign in.
    and offers **Add**.
 2. **Add Account…** in the menu's `···` signs a seat in to Claude Code for its
    meters. Your browser opens Claude's sign-in page; paste the code it shows
-   back into the app. A row whose meters have no sign-in has **Sign in
-   again…** in its `···` menu.
+   back into the app. That sign-in expires after some weeks. A row whose
+   sign-in has expired says **Sign in for usage** where its meter was, and
+   shows no old percent; click it, or **Sign in again…** in its `···` menu.
 3. A row with no saved Claude login reads "Sign in once" and has **Set Up**.
-   Set Up quits Claude and reopens it at its sign-in page. Sign in as that seat.
-   Once Claude has stayed on it for a minute, the app saves its login, and from
-   then on Switch moves to it.
+   Set Up quits Claude and reopens it at its sign-in page, and the notice reads
+   "Sign in to <seat> in Claude." Sign in as that seat. Once Claude has stayed
+   on it for a minute, the app saves its login, and from then on Switch moves
+   to it.
 4. For the automatic switch, click **Allow…** in the menu and turn on
    **Claude Accounts** under System Settings › Privacy & Security ›
    Accessibility. It answers Claude's quit prompt and types "resume" with it.
@@ -102,21 +104,27 @@ any other stop.
    Archived chats and scheduled runs stay with their seat.
 4. **Load.** It loads the target's saved login ("Loading <seat>…"). Set Up
    clears the sign-in instead, so Claude asks for one.
-5. **Launch and confirm.** It reopens Claude and waits up to 3 minutes (10 for
-   Set Up) for Claude's log to name the target and stay on it for a minute
-   ("Waiting for Claude to open as <seat>…"). Only lines Claude logs after
-   that launch count, found by their place in the log, never by the time they
-   print. Then the notice reads "Switched to <seat>." and the chats are resumed.
+5. **Launch and confirm.** It reopens Claude and waits up to 3 minutes for
+   Claude's log to name the target ("Waiting for Claude to open as <seat>…").
+   A switch you started is done as soon as Claude names it; an automatic switch
+   also waits for Claude to stay on it for a minute. Set Up is done once Claude
+   opens at its sign-in page. Only lines Claude logs after that launch count,
+   found by their place in the log, never by the time they print. Then the
+   notice reads "Switched to <seat>." and the chats are resumed.
 
 If Claude names another seat, asks for a new sign-in, or doesn't open in time,
-the switch rolls back: Claude quits, the chats move back, the previous login is
-loaded, and Claude reopens. The notice says why and ends "Back on <seat>." If
-you close Claude during the wait, the notice reads "Open Claude to finish
-switching to <seat>." If the app or the Mac stops mid-switch, the next launch
-reads the journal. That recovery never quits a running Claude and never types.
-If Claude is open on the target, when the recovery starts or at any step after
-its load, the switch is confirmed from its log. If it is open on any other
-seat, the switch ends there and the chats move back. If
+a switch you started ends there and leaves Claude as it is. The notice says
+why, as in "Research asked for a new sign-in.", until Claude names the seat you
+chose, and your chats wait in that seat's folder. An automatic switch, with
+nobody there to see it, rolls back instead: Claude quits, the chats move back,
+the previous login is loaded, and Claude reopens. The notice says why and ends
+"Back on <seat>." If you close Claude during the wait, the notice reads "Open
+Claude to finish switching to <seat>." If the app or the Mac stops mid-switch,
+the next launch reads the journal. That recovery never quits a running Claude
+and never types. If Claude is open on the target, when the recovery starts or
+at any step after its load, the switch is confirmed from its log. If it is open
+on any other seat, the switch ends there, and after an automatic switch the
+chats move back. If
 Claude is closed, a switch stopped before its load step is undone, one stopped
 after it is finished, and Claude is opened. The chats it was for are not
 resumed, and the notice and one notification say so, as in "Finished switching
@@ -262,10 +270,14 @@ are: the next launch types nothing.
   stops before it changes anything, until the format is one the app knows.
 - **The meters come from an undocumented usage service.** If it fails or
   changes, the meters aren't read, the automatic switch has no target, and
-  manual Switch still works.
+  manual Switch still works. A seat whose usage sign-in has expired isn't read
+  either. When that is the seat in use, nothing can show it out, so the
+  automatic switch never moves Claude off it; the notice reads "Auto-Switch
+  can't read <seat>. Sign in for usage." until you do.
 - **Claude may refuse a saved login at any time**, for a sign-in that is too
-  old or a change on its side. The switch rolls back, and the row asks you to
-  sign in once more, across relaunches, until you do. A refusal Claude logged
+  old or a change on its side. An automatic switch rolls back, a switch you
+  started leaves Claude where it went, and the row asks you to sign in once
+  more, across relaunches, until you do. A refusal Claude logged
   while the app wasn't running marks no saved login, but while it is Claude's
   last word on that seat, the automatic switch never goes there. Its row still
   shows Switch, and a switch you start runs at once. When the seat in use is
@@ -290,9 +302,12 @@ Nothing the app keeps leaves the Mac. It has no analytics and no update check.
   Code token: every 5 minutes, a minute after each reset, and at most once a
   minute after a turn ends. An HTTP 429 answer waits as long as the service
   asks, or 5 minutes.
-- **Token renewal.** When a seat's token has under 10 minutes left, the app
-  runs `claude -p /usage --no-session-persistence` for that seat, and Claude
-  Code renews the token itself. This spends no model usage.
+- **Token renewal.** When a seat's token has under 10 minutes left and its
+  refresh token is still good, the app runs `claude -p /usage
+  --no-session-persistence` for that seat, and Claude Code renews the token
+  itself. This spends no model usage. Once the refresh token is past its
+  deadline or Claude Code has cleared it, the app neither renews nor asks the
+  usage service for that seat until it is signed in again.
 - **Sign-in and removal, only when you click.** **Add Account…** and **Sign in
   again…** run `claude auth login --claudeai` and open Claude's sign-in page in
   your browser. **Remove…** runs `claude auth logout` for that seat.
@@ -306,7 +321,7 @@ connections as usual.
 | Where | What | When |
 |---|---|---|
 | `~/Library/Application Support/ClaudeAccounts` | Everything the app keeps: `accounts.json`, settings, each seat's Claude Code login folder, saved Claude logins, meter readings, the switch journal, backups, `resume.log`, and `diagnostics.jsonl` | Always |
-| `diagnostics.jsonl` | One line per change of Claude's state, a seat's state or the automatic decision, each switch's start and end, each limit stop as it arrives (whether Claude had held the seat a minute), and each new run of the seat in use's readings (full or not, and since when), with times, state names and row numbers only; and while a switch waits for Claude to quit, each look at Claude's windows that differs from the last or takes a second or more, with its time in milliseconds, window roles and button titles; at each switch's quit, how many chats are on its resume list for each reason (stopped for the limit, cut off by the quit, background tasks working, carried from an overtaken resume) and how many marks from an earlier quit it refused, then one line per chat with that reason and how its resume ended. No names, emails, ids, tokens, window titles or chat content. It rotates at 4 MB | Always |
+| `diagnostics.jsonl` | One line per change of Claude's state, a seat's state or the automatic decision, each switch's start and end, each limit stop as it arrives (whether Claude had held the seat a minute), and each new run of the seat in use's readings (full or not, and since when, or that its usage sign-in has expired), with times, state names and row numbers only; and while a switch waits for Claude to quit, each look at Claude's windows that differs from the last or takes a second or more, with its time in milliseconds, window roles and button titles; at each switch's quit, how many chats are on its resume list for each reason (stopped for the limit, cut off by the quit, background tasks working, carried from an overtaken resume) and how many marks from an earlier quit it refused, then one line per chat with that reason and how its resume ended. No names, emails, ids, tokens, window titles or chat content. It rotates at 4 MB | Always |
 | Login keychain | One `Claude Code-credentials-<hash>` item per seat, written by Claude Code. The app reads its token for the usage service | Always |
 | `~/Library/Application Support/Claude` | The claude.ai cookie rows, three keys in `config.json`, and chat records in `claude-code-sessions` | Written only during a switch, with Claude quit. Read to save the seat in use's login once Claude has stayed on it for a minute |
 | `~/Library/Logs/Claude/main.log` | Read only: which seat Claude is on and since when, refused sign-ins, chats stopped at a limit, and turns that ended | Always |
@@ -326,7 +341,9 @@ is never taller than the screen, and it opens on the seat in use.
   **Switch**. An out seat says "Out" with its reset time in place of the meter.
   Click the name to see both meters.
 - The seat in use shows both meters with their resets. When it is out, it also
-  says "Out" with its reset time beside **In use**.
+  says "Out" with its reset time beside **In use**. A 5-hour window that hasn't
+  started, because the seat has sent no message in it yet, says "not started"
+  in place of its reset: the usage service gives it none until then.
 - **Next** marks the seat the automatic switch would go to.
 - An account in several organizations, like a personal plan and a team, is one
   card with a row per organization. Its own personal organization shows as

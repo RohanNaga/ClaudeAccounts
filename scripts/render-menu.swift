@@ -253,6 +253,39 @@ func refusedOnlyOtherFacts() -> Facts {
     return f
 }
 
+/// Rohan's menu on the morning of 2026-12-01, on the same nine seats. Personal, in use since
+/// Sunday, Support · Individual, Personal 2 and Sam Work · Individual have Claude Code sign-ins
+/// past renewal: `lost` is what a read of each leaves, given the reading it had before it. Work ·
+/// RapidEye and Support · RapidEye have 5-hour windows not started, which the usage service gives
+/// no reset for. `switching` is the Set Up of School after he clicked it: `named` once Claude has
+/// opened on School, else while Claude still shows its sign-in page.
+func decemberFacts(lost: (SeatMeters) -> SeatMeters, switching: (named: Bool, line: String?)? = nil) -> Facts {
+    var f = Facts()
+    f.rows = ninePeople
+    f.claude = ClaudeFacts(installed: true, running: true, missing: [])
+    f.trusted = true
+    let fresh = now.addingTimeInterval(-2 * 60), hours = { (h: Double) in now.addingTimeInterval(-h * 3600) }
+    f.saved = Set(ninePeople.filter { $0.id != "r9" }.map(\.seat))
+    let seats = ninePeople.map(\.seat)
+    f.meters[seats[0]] = lost(m(nil, nil, 0, at(11, 0, dayOffset: 1), read: hours(131)))      // Personal
+    f.meters[seats[1]] = m(nil, nil, 100, at(18, 0), read: fresh)                                // Work · Individual
+    f.meters[seats[2]] = m(0, nil, 8, at(18, 0, dayOffset: 4), read: fresh)                      // Work · RapidEye
+    f.meters[seats[3]] = lost(m(nil, nil, 100, at(20, 0, dayOffset: -3), read: hours(154)))     // Support · Individual
+    f.meters[seats[4]] = m(0, nil, 57, at(15, 0, dayOffset: 4), read: fresh)                     // Support · RapidEye
+    f.meters[seats[5]] = m(nil, nil, 3, at(4, 0, dayOffset: 1), read: fresh)                     // School
+    f.meters[seats[6]] = lost(m(0, nil, 6, at(22, 0, dayOffset: -1), read: hours(80)))          // Personal 2
+    f.meters[seats[7]] = lost(m(nil, nil, 100, at(16, 0, dayOffset: -5), read: hours(146)))     // Sam Work · Individual
+    f.meters[seats[8]] = m(0, nil, 23, at(20, 0, dayOffset: 6), read: fresh)                     // Sam Work · RapidEye
+    guard let switching else {
+        f.log.read(logLine(hours(69), seats[0]), readAt: hours(69))
+        return f
+    }
+    if switching.named { f.log.read(logLine(now.addingTimeInterval(-20), seats[5]), readAt: now.addingTimeInterval(-20)) }
+    if let line = switching.line { f.switching = SwitchFacts(target: seats[5], step: line) }
+    f.saved.remove(seats[5])
+    return f
+}
+
 // MARK: - Drawing
 
 struct Shot: View {
@@ -440,6 +473,18 @@ enum RenderMenu {
         both("nine-overflow-900pt-expanded", Screen(visible: 900) {
             Shot(nineFacts(extra: true), visible: 900, header: MenuHeader(updatedAt: now),
                  expanded: ["Personal", "Work · RapidEye", "Support · Individual", "School", "Sam Work · Individual"])
+        })
+
+        // 2026-12-01: the morning's menu, the one switch he started, and the menu once Claude is on School.
+        let expired = { (old: SeatMeters) in SeatMeters(readAt: now.addingTimeInterval(-2 * 60), signedOut: true) }
+        both("december-morning", Screen(visible: nil) {
+            Shot(decemberFacts(lost: expired), visible: 1400, expanded: ["Personal 2", "Work · RapidEye", "Support · RapidEye"])
+        })
+        both("december-set-up-sign-in-page", Screen(visible: nil) {
+            Shot(decemberFacts(lost: expired, switching: (false, nil)), visible: 1400, failure: "Sign in to School in Claude.")
+        })
+        both("december-set-up-on-school", Screen(visible: nil) {
+            Shot(decemberFacts(lost: expired, switching: (true, nil)), visible: 1400)
         })
 
         // The title's ··· menu open on Switch Order. SwiftUI fills a Menu's NSMenu only when it opens

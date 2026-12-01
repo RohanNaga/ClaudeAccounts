@@ -314,6 +314,36 @@ struct RulesTests {
               "a missing, null, or null-utilization window is no window")
         check(UsageWindow(notStarted["five_hour"])?.utilization == 0 && UsageWindow(noFiveHour["seven_day"])?.utilization == 41.5,
               "a window at 0 with no reset is still a window")
+
+        // A meter line's reset: ahead, not started (no reset from the service), or passed.
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        check(MeterReading(percent: 0, resetsAt: nil).resetText(now: t) == "not started",
+              "a window the service gives no reset for has not started")
+        check(MeterReading(percent: 6, resetsAt: t + 3600).resetText(now: t) == "resets \(ClockText.time(t + 3600, now: t))",
+              "a reset ahead reads as its time")
+        check(MeterReading(percent: 6, resetsAt: t - 60).resetText(now: t) == nil, "a reset that passed says nothing until the next read")
+
+        // A seat's Claude Code sign-in, as its keychain item holds it (2026-12-01: four seats).
+        func signIn(access: String = "a", expires: TimeInterval, refresh: String? = "r", deadline: TimeInterval?) -> UsageSignIn {
+            UsageSignIn.of(accessToken: access, expiresAt: t + expires, refreshToken: refresh, refreshDeadline: deadline.map { t + $0 },
+                           now: t, margin: 600)
+        }
+        check(signIn(expires: 3600, deadline: 86_400) == .usable, "an access token with time left is used as it is")
+        check(signIn(expires: 300, deadline: 86_400) == .renewable && signIn(expires: -3600, deadline: nil) == .renewable,
+              "an access token near or past its end is renewed while the refresh token lasts")
+        check(signIn(expires: -7.8 * 3600, deadline: -8 * 3600) == .signedOut,
+              "both past their end, as Personal, Support and Sam Work were: signed out")
+        check(signIn(access: "", expires: -1.8e9, refresh: "", deadline: 540 * 3600) == .signedOut,
+              "tokens emptied after a refused renewal, as Personal 2 was: signed out, though the old deadline is ahead")
+        check(signIn(expires: 2 * 3600, deadline: -60) == .usable && signIn(expires: 300, deadline: -60) == .usable,
+              "with the refresh token past its deadline, the access token still serves out its time")
+
+        // A seat found signed out shows no meter and decides nothing; an earlier build's file reads back.
+        let gone = SeatMeters(readAt: t, signedOut: true)
+        check(!gone.isFresh(at: t) && !gone.isStale(at: t) && gone.fullUntil(at: t) == nil && gone.fuller == nil && gone.readText(at: t) == "signed out",
+              "a signed-out seat is neither fresh nor stale, never out, and has no meter")
+        let older = try? JSONDecoder().decode(SeatMeters.self, from: Data(#"{"readAt": 100, "weekly": {"percent": 6}}"#.utf8))
+        check(older?.signedOut == false && older?.weekly?.percent == 6, "meters.json from an earlier build reads back, not signed out")
     }
 
     // MARK: Settings

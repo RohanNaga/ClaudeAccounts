@@ -241,6 +241,29 @@ struct UsageWindow: Equatable {
     }
 }
 
+/// A seat's Claude Code sign-in, the login its meters are read with, as its keychain item holds it.
+/// Claude Code renews the access token with the refresh token until the refresh token's own fixed
+/// deadline, a month or so after the sign-in; past it, or once Claude Code has cleared the tokens
+/// after a refused renewal, only signing in again reads the seat.
+enum UsageSignIn: Equatable {
+    /// The access token has time left: ask the usage service with it.
+    case usable
+    /// The access token is out or nearly so, and the refresh token can still renew it.
+    case renewable
+    /// Neither token can read the seat: it needs signing in again.
+    case signedOut
+
+    /// `margin` is how much time the access token must have left to be used as it is.
+    static func of(accessToken: String, expiresAt: Date, refreshToken: String?, refreshDeadline: Date?,
+                   now: Date, margin: TimeInterval) -> UsageSignIn {
+        let access = !accessToken.isEmpty
+        if access, expiresAt.timeIntervalSince(now) > margin { return .usable }
+        if let refresh = refreshToken, !refresh.isEmpty, refreshDeadline.map({ $0 > now }) ?? true { return .renewable }
+        // No renewal left: the access token serves out whatever time it still has.
+        return access && expiresAt > now ? .usable : .signedOut
+    }
+}
+
 // MARK: - Settings
 
 /// What the menu bar item shows next to its gauge.
@@ -642,10 +665,8 @@ enum Limits {
     /// An unattended switch that can't get Claude to quit this long cancels and stops. A manual
     /// switch has no limit: the person answers Claude's prompt.
     static let autoQuitWait: TimeInterval = 3 * 60
-    /// Time for a relaunched Claude to name and settle on the target.
+    /// Time for a relaunched Claude to name the target, and for an automatic switch to settle on it.
     static let confirmWait: TimeInterval = 3 * 60
-    /// Set Up waits for a person to sign in.
-    static let setUpConfirmWait: TimeInterval = 10 * 60
     /// A chat not on screen, or still running, is retried this often for this long, then named.
     static let resumeEvery: TimeInterval = 60
     static let resumeFor: TimeInterval = 30 * 60
@@ -657,6 +678,15 @@ enum Limits {
 struct MeterReading: Equatable, Codable {
     var percent: Double
     var resetsAt: Date?
+
+    /// When this meter resets, as its meter line says it: its time while that is ahead; "not
+    /// started" for a window with no reset, which the usage service opens at the seat's first
+    /// message (it answers `"resets_at": null` until then); nil once the reset has passed, until
+    /// the read that follows every reset replaces the reading.
+    func resetText(now: Date) -> String? {
+        guard let resetsAt else { return "not started" }
+        return resetsAt > now ? "resets \(ClockText.time(resetsAt, now: now))" : nil
+    }
 }
 
 /// A seat's meters; nil readAt means not read yet.
@@ -670,14 +700,42 @@ struct SeatMeters: Equatable, Codable {
     /// When the seat began reading the way this reading does, full or with room: the first of its
     /// readings in a row that all did. A reading from an earlier build has none, and is its own first.
     var since: Date?
+    /// The read at `readAt` found the seat's Claude Code sign-in gone (`UsageSignIn.signedOut`): no
+    /// meter is kept, since an old percent would read as current, and nothing decides on the seat
+    /// until signing in again brings a reading.
+    var signedOut = false
+
+    init(fiveHour: MeterReading? = nil, weekly: MeterReading? = nil, readAt: Date? = nil, wokeSince: Date? = nil,
+         since: Date? = nil, signedOut: Bool = false) {
+        self.fiveHour = fiveHour
+        self.weekly = weekly
+        self.readAt = readAt
+        self.wokeSince = wokeSince
+        self.since = since
+        self.signedOut = signedOut
+    }
+
+    /// A file from an earlier build has no `signedOut`.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fiveHour = try c.decodeIfPresent(MeterReading.self, forKey: .fiveHour)
+        weekly = try c.decodeIfPresent(MeterReading.self, forKey: .weekly)
+        readAt = try c.decodeIfPresent(Date.self, forKey: .readAt)
+        wokeSince = try c.decodeIfPresent(Date.self, forKey: .wokeSince)
+        since = try c.decodeIfPresent(Date.self, forKey: .since)
+        signedOut = try c.decodeIfPresent(Bool.self, forKey: .signedOut) ?? false
+    }
 
     /// When this run of readings, full or with room, began.
     var runSince: Date? { since ?? readAt }
 
     /// The fuller of the two meters: the one a compact row and the menu bar show.
     var fuller: MeterReading? { [fiveHour, weekly].compactMap { $0 }.max { $0.percent < $1.percent } }
-    func isFresh(at now: Date) -> Bool { wokeSince == nil && (readAt.map { now.timeIntervalSince($0) < Limits.freshness } ?? false) }
-    func isStale(at now: Date) -> Bool { readAt != nil && !isFresh(at: now) }
+    /// A reading from the last `Limits.freshness`, since the Mac last woke, that read the meters.
+    func isFresh(at now: Date) -> Bool {
+        !signedOut && wokeSince == nil && (readAt.map { now.timeIntervalSince($0) < Limits.freshness } ?? false)
+    }
+    func isStale(at now: Date) -> Bool { readAt != nil && !signedOut && !isFresh(at: now) }
 
     /// Fresh, and no reset of its own has passed since it was read: the only reading the automatic
     /// switch acts on. Once a reset passes, the seat is read again before anything is decided on it
@@ -687,9 +745,10 @@ struct SeatMeters: Equatable, Codable {
         return ![fiveHour, weekly].contains { m in m?.resetsAt.map { $0 > readAt && $0 <= now } ?? false }
     }
 
-    /// "not read yet", "read 40 min ago", or nil while fresh.
+    /// "not read yet", "read 40 min ago", "signed out", or nil while fresh.
     func readText(at now: Date) -> String? {
         guard let readAt else { return "not read yet" }
+        if signedOut { return "signed out" }
         guard !isFresh(at: now) else { return nil }
         let minutes = Int(now.timeIntervalSince(readAt) / 60)
         return minutes < 120 ? "read \(minutes) min ago" : "read \(minutes / 60) h ago"
@@ -1222,7 +1281,7 @@ enum NoticeAction: Equatable { case openAccessibility, addSeat }
 struct Notice: Equatable {
     /// Lower is more important; the menu shows only the first.
     enum Kind: Int, Comparable {
-        case switching, failure, waiting, accessibility, shapeMissing, claude, success
+        case switching, failure, waiting, accessibility, shapeMissing, signedOut, claude, success
         static func < (a: Kind, b: Kind) -> Bool { a.rawValue < b.rawValue }
     }
     let kind: Kind
@@ -1305,6 +1364,13 @@ enum AppState {
         if let shape = f.claude.missing.min() {
             all.append(Notice(kind: .shapeMissing, text: "Switching on its own is paused. \(shape.why).",
                               detail: "Switching on its own is paused. \(shape.why). It turns back on by itself once that changes."))
+        }
+        // The automatic switch acts only on a current reading of the seat in use, so a seat in use
+        // that can't be read is never switched from: the person is told, since nothing else shows it.
+        if status == .on, f.switching == nil, let hold = f.hold, f.meters[hold.seat]?.signedOut == true {
+            let seat = name(hold.seat) ?? "The seat in use"
+            all.append(Notice(kind: .signedOut, text: "Auto-Switch can't read \(seat). Sign in for usage.",
+                              detail: "\(seat)'s usage sign-in has expired, so Auto-Switch can't tell when it runs out. Sign in for usage on its row."))
         }
         if !f.claude.installed { all.append(Notice(kind: .claude, text: "Claude isn't installed.")) }
         else if !f.claude.running { all.append(Notice(kind: .claude, text: "Claude isn't running.")) }

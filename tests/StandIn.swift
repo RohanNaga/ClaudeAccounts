@@ -529,7 +529,18 @@ final class StandInUsage: UsageReader, @unchecked Sendable {
                                   weekly: UsageWindow(utilization: weekly, resetsAt: resetsAt?.addingTimeInterval(86_400 * 3)))
         }
     }
+    /// Each window as the usage service answers it: utilization and reset, or nil for a window the
+    /// plan doesn't have (`"five_hour": null`). A nil reset is a window not started yet.
+    func set(_ seat: StandSeat, fiveHour: (Double, Date?)?, weekly: (Double, Date?)?) {
+        lock.withLock {
+            meters[seat.tag] = .ok(fiveHour: fiveHour.map { UsageWindow(utilization: $0.0, resetsAt: $0.1) },
+                                  weekly: weekly.map { UsageWindow(utilization: $0.0, resetsAt: $0.1) })
+        }
+    }
     func fail(_ seat: StandSeat) { lock.withLock { meters[seat.tag] = .unreadable } }
+    /// The seat's Claude Code sign-in is gone: its refresh token passed its deadline, or Claude Code
+    /// emptied the tokens after a refused renewal.
+    func signOut(_ seat: StandSeat) { lock.withLock { meters[seat.tag] = .signedOut } }
     /// `seat` reads full: unchanged if a meter is already at 100, else its 5-hour meter at 100.
     func readsFull(_ seat: StandSeat, resetsAt: Date) {
         let full: Bool = lock.withLock {

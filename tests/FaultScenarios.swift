@@ -159,7 +159,9 @@ final class Strike: @unchecked Sendable {
     // after launch): the person opens Claude, and the app confirms then.
     let parked = SwitchJournal.load()?.parked == true
     if claude.pids().isEmpty {
-        h.check(parked, "A: Claude is left closed only by a parked switch that keeps its journal (8 A, section 7); notice \(lines)")
+        // A switch by hand is done at the Named line, so Claude dying after it is past the switch.
+        h.check(parked || (fault == .killClaude && step.hook == "confirm"),
+                "A: Claude is left closed only by a parked switch that keeps its journal (8 A, section 7); notice \(lines)")
         claude.start()
     }
     await h.run(until: { note(); return !h.switchInFlight && SwitchJournal.load() == nil && claude.held != nil }, limit: 1800)
@@ -174,7 +176,8 @@ final class Strike: @unchecked Sendable {
     if !step.setUp { h.check(h.savedAt(C) == gammaAt, "A: Gamma's saved login, outside the switch, is untouched") }
     // Section 6, Recovery: before load the switch is undone, from load on it is finished.
     if fault == .killApp {
-        let want = step.finishes ? "Finished switching to \(targetRow)" : "Switch to \(targetRow) undone"
+        // A recovered Set Up ends, as any Set Up does, at Claude's sign-in page.
+        let want = step.finishes ? (step.setUp ? "Sign in to \(targetRow) in Claude." : "Finished switching to \(targetRow)") : "Switch to \(targetRow) undone"
         h.check(held == (step.finishes ? target : A), "recovery after the kill at \(step.name) ends on \(step.finishes ? targetRow : "Alpha") (section 6)")
         h.check(lines.contains { $0.contains(want) }, "the person sees \"\(want)\" (section 7); saw \(lines)")
         // Killed before its quit request, the switch changed nothing in Claude: the undo only clears
@@ -183,17 +186,21 @@ final class Strike: @unchecked Sendable {
             h.check(h.quits == 0 && h.launches == 0, "the undo of a switch killed before its quit asks Claude nothing: \(h.claude.actions)")
         }
     }
-    if fault == .killClaude, step.hook != "quit" {
+    if fault == .killClaude, step.hook == "confirm" {
+        h.check(lines.contains { $0.contains("Switched to \(targetRow).") }, "a switch by hand is done once Claude names \(targetRow), before Claude dies; saw \(lines)")
+        h.check(held == target, "and Claude opened again is on \(targetRow)")
+    } else if fault == .killClaude, step.hook != "quit" {
         h.check(lines.contains { $0.contains("Open Claude to finish switching to \(targetRow)") }, "the parked switch says \"Open Claude to finish switching to \(targetRow).\" (section 7); saw \(lines)")
         h.check(held == target, "the parked switch confirms \(targetRow) once Claude opens (section 7)")
     }
 
     checkActs(h)
     if fault == .failedRead, step.hook == "confirm" {
-        h.check(held == A, "B: a confirm that can't read the log rolls back (section 8)")
-        // Spec 11: the rollback's reason holds the notice over any pause.
-        h.check(lines.contains { $0.contains("\(targetRow) didn't open in time. Back on Alpha.") },
-                "B: one line says why the switch went back (sections 6 and 8); saw \(lines)")
+        // A switch by hand never goes back: Claude stays on the target it opened on.
+        h.check(held == target && h.quits == 1, "B: a confirm that can't read the log leaves Claude as it opened (section 8): \(h.claude.actions)")
+        // Spec 11: the switch's reason holds the notice over any pause.
+        h.check(lines.contains { $0 == "\(targetRow) didn't open in time." },
+                "B: one line says why the switch ended (sections 6 and 8); saw \(lines)")
     }
 
     await checkSavedLogins(h, saved + (step.setUp && h.savedAt(C) != nil ? [("Gamma", C)] : []))

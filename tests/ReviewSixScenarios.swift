@@ -91,7 +91,7 @@ let reviewSixScenarios: [Scenario] = [
     },
 
     Scenario(pair: "(Claude refused Beta's login while the app was quit; the person switches to Beta by hand)",
-             model: "review six finding 5: the refusal guard only keeps the automatic switch off Beta; its row shows Switch, and a hand Switch to it runs at once and may roll back") { h in
+             model: "review six finding 5: the refusal guard only keeps the automatic switch off Beta; its row shows Switch, and a hand Switch to it runs at once and never goes back") { h in
         await h.betaRefusedBeforeLaunch()
         h.check(h.action("Beta") == .switchTo && h.nextRow == "Gamma", "Beta shows Switch, and Next is Gamma: \(String(describing: h.state("Beta"))), next \(String(describing: h.nextRow))")
         let clicked = h.now
@@ -99,8 +99,9 @@ let reviewSixScenarios: [Scenario] = [
         await h.run(until: { h.quits > 0 }, limit: 60)
         h.check(h.claude.at("quit").first.map { $0.timeIntervalSince(clicked) <= Double(Store.tickEvery) } ?? false,
                 "Claude is asked to quit at once: \(h.claude.at("quit").map { Int($0.timeIntervalSince(clicked)) })")
-        await h.run(until: { h.noticeHas("Back on Alpha") && h.claude.held == A && !h.switchInFlight }, limit: 5 * 60)
-        h.check(h.claude.held == A && h.noticeHas("Back on Alpha"), "Claude refuses Beta again, and the switch rolls back: \(h.seen)")
+        await h.run(until: { h.claude.held?.account == B.account && h.claude.held != B && !h.switchInFlight }, limit: 5 * 60)
+        h.check(h.claude.held?.account == B.account && h.claude.held != B && h.quits == 1 && !h.noticeHas("Back on"),
+                "Claude refuses Beta again and falls back, and the switch leaves it there: \(h.seen)")
     },
 
     Scenario(pair: "(An earlier build was stopped mid-resume and left the chat on disk; the app launches)",

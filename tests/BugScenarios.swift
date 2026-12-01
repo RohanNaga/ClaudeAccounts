@@ -183,12 +183,15 @@ let bugScenarios: [Scenario] = [
         h.check(Limits.autoSwitchSpacing == 15 * 60, "autoSwitchSpacing is 15 min: \(Limits.autoSwitchSpacing)")
     },
 
-    Scenario(pair: "(Rollback, the person declines the quit)", model: "an undo that can't quit Claude waits for Claude to close, then undoes") { h in
+    // Only an automatic switch goes back (Rohan, 2026-12-01), so only its undo can meet a Claude
+    // that won't quit: its Quit anyway press doesn't land, and after the 3 min wait it cancels.
+    Scenario(pair: "(Automatic switch rolls back, Claude won't quit for the undo)", model: "an undo that can't quit Claude waits for Claude to close, then undoes") { h in
         await h.standard()
         h.claude.stale = [B]
-        h.click("Beta")
-        await h.run(until: { h.claude.actions.contains("launch") }, limit: 600)
-        h.claude.quitBehaviour = .promptCancelled
+        h.claude.logLimitStop("local_one", seatReadsFull: true)
+        await h.run(until: { h.claude.actions.contains("launch") }, limit: 20 * 60)
+        h.claude.quitBehaviour = .promptUnanswered
+        h.claude.quitAnywayLands = false
         await h.run(until: { h.noticeHas("Quit Claude to undo the switch to Beta.") }, limit: 900)
         h.check(h.noticeHas("Quit Claude to undo the switch to Beta."), "the notice asks to quit Claude: \(h.notice)")
         let asked = h.quits
