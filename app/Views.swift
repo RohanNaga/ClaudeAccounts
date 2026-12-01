@@ -57,9 +57,10 @@ enum MenuLayout {
         seat.state != .inUse && (seat.meters.fiveHour != nil || seat.meters.weekly != nil)
     }
 
-    /// Whether a row shows both meters: the seat in use always, another seat while it is expanded.
+    /// Whether a row shows both meters: the seat in use always, unless it is signed out and has none
+    /// to show; another seat while it is expanded.
     static func showsMeters(_ seat: Seat, expanded: Set<Identity>) -> Bool {
-        seat.state == .inUse || (expanded.contains(seat.id) && canExpand(seat))
+        (seat.state == .inUse && !seat.meters.signedOut) || (expanded.contains(seat.id) && canExpand(seat))
     }
 
     static func rowHeight(_ seat: Seat, expanded: Set<Identity>) -> CGFloat {
@@ -156,6 +157,10 @@ extension Color {
     /// The menu's quiet text. The system's secondary label measures about 3.9:1 on the light menu;
     /// this keeps 4.5:1 or more on the menu and on the lit row in use, in light and dark.
     static let quietText = Color.primary.opacity(0.7)
+    /// Accent text, for the Next mark and a row's text button. The accent alone measures about
+    /// 3.8:1 on the card; mixed a fifth toward the label colour (darker in light, lighter in dark)
+    /// it keeps 4.5:1 or more in both.
+    static let accentText = Color.accentColor.mix(with: .primary, by: 0.2)
 }
 
 /// How long ago a seat's meters were read, while they are no longer fresh: "Read 42m ago", or
@@ -203,16 +208,17 @@ struct MeterLine: View {
             Text(meter.map { "\(Int($0.percent.rounded()))%" } ?? "–").monospacedDigit().fontWeight(.semibold)
                 .foregroundStyle(stale ? Color.quietText : .primary)
                 .frame(width: 34, alignment: .trailing)
-            Text(meter.flatMap { shortReset($0.resetsAt, now: now) }.map { "resets \($0)" } ?? "")
+            Text(meter?.resetText(now: now) ?? "")
                 .foregroundStyle(Color.quietText).lineLimit(1)
                 .frame(width: 100, alignment: .trailing)
         }
         .font(.caption)
         .frame(height: MenuLayout.meterLine)
         .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isStaticText)
         .accessibilityLabel(label)
         .accessibilityValue(meter.map { m in
-            "\(Int(m.percent.rounded())) percent" + (shortReset(m.resetsAt, now: now).map { ", resets \($0)" } ?? "")
+            "\(Int(m.percent.rounded())) percent" + (m.resetText(now: now).map { ", \($0)" } ?? "")
         } ?? "not read")
     }
 }
@@ -629,11 +635,9 @@ struct MoveItems: View {
 }
 
 /// The mark on the seat the automatic switch goes to next, so the switch order shows in the menu.
-/// The accent alone measures about 3.8:1 on the card; mixed a fifth toward the label colour (darker
-/// in light, lighter in dark) it keeps 4.5:1 or more in both.
 struct NextMark: View {
     var body: some View {
-        Text("Next").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor.mix(with: .primary, by: 0.2)).fixedSize()
+        Text("Next").font(.caption.weight(.semibold)).foregroundStyle(Color.accentText).fixedSize()
             .help("Auto-switch goes here next when Claude stops a chat for usage. Switch Order in the title's ··· menu, and Move Up and Move Down in a row's ··· menu, change it.")
     }
 }
@@ -728,7 +732,7 @@ struct SeatRow: View {
     @ViewBuilder private var status: some View {
         switch seat.state {
         case .inUse:
-            if let age = readAge(seat.meters, now: now) { quiet(age) }
+            if seat.meters.signedOut { signInForUsage } else if let age = readAge(seat.meters, now: now) { quiet(age) }
             InUseMark(meters: seat.meters, now: now)
         case .switching:
             ProgressView().controlSize(.mini)
@@ -739,6 +743,8 @@ struct SeatRow: View {
             // Opened, its meter lines below say when each resets.
             Text(outLabel(MenuLayout.showsMeters(seat, expanded: looks.expanded) ? nil : resetsAt, now: now))
                 .font(.caption).fontWeight(.semibold).lineLimit(1).fixedSize()
+        case .ready where seat.meters.signedOut:
+            signInForUsage
         case .ready:
             if let fuller = seat.meters.fuller, !stale {
                 Text("\(Int(fuller.percent.rounded()))%").font(.caption).monospacedDigit().fontWeight(.semibold).fixedSize()
@@ -747,6 +753,16 @@ struct SeatRow: View {
             }
             MeterBar(meter: seat.meters.fuller, stale: stale).frame(width: 40)
         }
+    }
+
+    /// A seat whose usage sign-in is gone says so where its meter would be, and the words are the
+    /// button that signs it in again.
+    private var signInForUsage: some View {
+        Button("Sign in for usage") { actions.signIn(seat) }
+            .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(Color.accentText)
+            .lineLimit(1).fixedSize()
+            .help("Its usage sign-in has expired. Sign in again to read its meters.")
+            .accessibilityLabel("Sign in for \(seat.name)'s usage")
     }
 
     private func quiet(_ text: String) -> some View {
@@ -787,7 +803,8 @@ struct SeatRow: View {
         case .out(let at): state = "Out" + (shortReset(at, now: now).map { ", resets \($0)" } ?? "")
         case .ready: state = "Ready"
         }
-        return ([state] + (meter.map { [$0] } ?? []) + (seat.meters.readText(at: now).map { [$0] } ?? [])).joined(separator: ", ")
+        let read = seat.meters.signedOut ? "usage needs sign-in" : seat.meters.readText(at: now)
+        return ([state] + (meter.map { [$0] } ?? []) + (read.map { [$0] } ?? [])).joined(separator: ", ")
     }
 }
 

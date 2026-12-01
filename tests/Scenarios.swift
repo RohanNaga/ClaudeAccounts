@@ -325,24 +325,22 @@ let scenarios: [Scenario] = [
         h.check(h.hasSavedLogin(B), "Beta's login is saved once confirmed")
         h.check(h.hasSavedLogin(A), "Alpha's saved login is intact")
     },
-    Scenario(pair: "(Set Up on T, Claude signs in as another row)", model: "7: \"Claude signed in as <X>, not <T>. Back on <S>.\"; 13.1 rolls back, chats never stranded; 1: a login is filed only under the seat Claude held") { h in
+    Scenario(pair: "(Set Up on T, Claude signs in as another row)", model: "7: Set Up ended at Claude's sign-in page, so the person's sign-in as another row stands: nothing goes back; 1: a login is filed only under the seat Claude held") { h in
         try? h.rows([("Alpha", A), ("Beta", B), ("Gamma", C)])
         try? await h.savedLogin("Alpha", A)
         h.claude.addChat("local_one", in: A, lastActivity: h.clock.now())
         h.claudeHoldsSettled(); h.make(); await h.tick()
         h.claude.signsInAs = C
         h.click("Beta")
-        await h.run(until: { h.noticeHas("Back on Alpha") }, limit: 900)
-        h.check(h.noticeHas("Claude signed in as Gamma, not Beta. Back on Alpha."), "the row says why: \(h.notice)")
-        await h.run(until: { h.claude.held == A }, limit: 300)
-        h.check(h.claude.held == A, "rolled back to Alpha: holds \(String(describing: h.claude.held))")
-        h.check(h.claude.chats(in: A).contains("local_one") && !h.claude.chats(in: B).contains("local_one") && !h.claude.chats(in: C).contains("local_one"),
-                "the chat is back in Alpha's folder")
-        h.check(!h.hasSavedLogin(B), "nothing is filed under Beta: Claude never held Beta")
-        h.check(h.state("Beta") == .needsSignIn, "Beta still Needs sign-in: \(String(describing: h.state("Beta")))")
+        await h.run(until: { h.claude.held == C && h.hasSavedLogin(C) }, limit: 900)
+        h.check(h.claude.held == C && h.state("Gamma") == .inUse, "Claude stays on Gamma, where the person signed in: \(String(describing: h.claude.held)), \(h.notice)")
+        h.check(h.quits == 1 && h.launches == 1, "nothing quits Claude to go back: \(h.claude.actions)")
+        h.check(h.hasSavedLogin(C) && !h.hasSavedLogin(B), "the login is filed under Gamma, which Claude held, and nothing under Beta")
+        h.check(h.state("Beta") == .needsSignIn && h.noticeHas("Sign in to Beta in Claude."), "Beta still Needs sign-in, as the line says: \(String(describing: h.state("Beta"))), \(h.notice)")
+        h.check(h.claude.chats(in: B).contains("local_one"), "the chat waits with Beta")
         h.check(h.hasSavedLogin(A), "Alpha's saved login is intact")
     },
-    Scenario(pair: "(Set Up on T, the target organization refuses the new sign-in)", model: "6: a refused target rolls back and shows Needs sign-in; 1 and 13a.2: a login is saved only under a settled hold") { h in
+    Scenario(pair: "(Set Up on T, the target organization refuses the new sign-in)", model: "6: Set Up is the person's once Claude opens, so a refusal leaves Claude where it falls back, and the row shows Needs sign-in; 1 and 13a.2: a login is saved only under a settled hold") { h in
         try? h.rows([("Alpha", A), ("Beta", B)])
         try? await h.savedLogin("Alpha", A)
         h.claude.addChat("local_one", in: A, lastActivity: h.clock.now())
@@ -350,10 +348,11 @@ let scenarios: [Scenario] = [
         h.claude.signsInAs = B
         h.claude.stale = [B]
         h.click("Beta")
-        await h.run(until: { h.claude.held == A && h.launches >= 2 }, limit: 900)
+        await h.run(until: { h.claude.held != nil && h.claude.held != B }, limit: 900)
         await h.pass(ClaudeTiming.settle + 10)
-        h.check(h.claude.held == A, "rolled back to Alpha: holds \(String(describing: h.claude.held)), \(h.notice)")
-        h.check(h.claude.chats(in: A).contains("local_one"), "the chat is back in Alpha's folder")
+        h.check(h.claude.held?.account == B.account && h.claude.held != B, "Claude stays where it fell back: holds \(String(describing: h.claude.held)), \(h.notice)")
+        h.check(h.quits == 1 && h.launches == 1, "nothing quits Claude to go back: \(h.claude.actions)")
+        h.check(h.claude.chats(in: B).contains("local_one"), "the chat waits with Beta")
         h.check(!h.hasSavedLogin(B), "nothing is filed under Beta: Claude never held Beta settled")
         h.check(h.state("Beta") == .needsSignIn, "Beta Needs sign-in: \(String(describing: h.state("Beta")))")
         h.check(h.hasSavedLogin(A), "Alpha's saved login is intact")
@@ -577,14 +576,17 @@ let scenarios: [Scenario] = [
         h.check(h.quits == 2, "the app quit it once more: \(h.claude.actions)")
         h.check(h.claude.held == B && h.claude.chats(in: B).contains("local_one"), "and carried on to Beta: \(String(describing: h.claude.held)), \(h.notice)")
     },
+    // A switch by hand is done at the Named line; an automatic one waits for the hold to settle, so
+    // Claude can restart inside its confirm.
     Scenario(pair: "(Confirm, Claude restarts by itself)", model: "NewRun then Named: confirm as usual") { h in
         await h.standard()
-        h.click("Beta")
-        await h.run(until: { h.claude.held == B }, limit: 300)
+        h.claude.logLimitStop("local_one", seatReadsFull: true)
+        await h.run(until: { h.claude.held == B }, limit: 20 * 60)
         await h.pass(10)
+        h.check(h.switchInFlight, "setup: the automatic switch is still confirming: \(h.notice)")
         h.claude.stop(); h.claude.start()
-        await h.run(until: { h.state("Beta") == .inUse }, limit: 300)
-        h.check(h.state("Beta") == .inUse && h.claude.held == B, "NewRun then Named confirms as usual")
+        await h.run(until: { h.claude.held == B && h.state("Beta") == .inUse && !h.switchInFlight }, limit: 300)
+        h.check(h.state("Beta") == .inUse && h.claude.held == B && h.noticeHas("Switched to Beta"), "NewRun then Named confirms as usual: \(h.notice)")
         h.check(h.quits == 1 && h.claude.signInOnDisk() == B, "no rollback: \(h.claude.actions)")
     },
     Scenario(pair: "(Any step, the app is quit, crashed or updated)", model: "\"Finished switching to <T>\" or \"Switch to <T> undone\"") { h in
@@ -680,14 +682,14 @@ let scenarios: [Scenario] = [
         h.claude.namedLineChanged = true
         h.click("Beta")
         await h.run(until: { !h.switchInFlight }, limit: 1800)
-        // Spec 11: the rollback's reason is a failure the person must act on, so it holds the one
+        // Spec 11: the switch's reason is a failure the person must act on, so it holds the one
         // notice over the pause; the paused line shows once it is closed.
-        h.check(h.notice == ["Beta didn't open in time. Back on Alpha."], "the rollback's reason holds the notice: \(h.notice)")
+        h.check(h.notice == ["Beta didn't open in time."], "the switch's reason holds the notice: \(h.notice)")
         h.store.closeNotice()
         await h.tick()
         h.check(h.noticeHas(pausedLine), "a launch with no Named line pauses automatic switching, in one line, once the failure is closed: \(h.notice)")
-        await h.run(until: { h.claude.held != nil }, limit: 60)
-        h.check(h.claude.held == A && h.claude.chats(in: A).contains("local_one"), "confirm could not read the log, so it rolled back to Alpha with the chat: \(String(describing: h.claude.held))")
+        h.check(h.claude.held == B && h.claude.chats(in: B).contains("local_one") && h.quits == 1,
+                "a switch by hand never goes back: Claude stays as it opened, on Beta's sign-in, with the chat: \(String(describing: h.claude.held)), \(h.claude.actions)")
         h.check(h.hasSavedLogin(A) && h.hasSavedLogin(B), "every saved login intact")
         let quits = h.quits
         h.claude.logLimitStop("local_one", seatReadsFull: true)
@@ -977,15 +979,16 @@ let scenarios: [Scenario] = [
         h.check(h.noticeHas("Switch cancelled"), "the notice says so: \(h.notice)")
         h.check(h.claude.held == A && h.claude.signInOnDisk() == A && h.claude.chats(in: A).contains("local_one"), "nothing changed")
     },
-    Scenario(pair: "(Switch step 6, Claude names another pair)", model: "roll back; \"<seat> asked for a new sign-in. Back on <S>.\"") { h in
+    Scenario(pair: "(Switch step 6, Claude names another pair)", model: "a switch by hand never goes back: \"Claude opened as <X>, not <T>.\", and Claude stays where it opened") { h in
         await h.standard()
-        h.claude.stale = [B]
+        h.claude.opensAsOnce = C
         h.click("Beta")
-        await h.run(until: { h.noticeHas("Back on Alpha") && h.claude.held == A }, limit: 600)
-        h.check(h.noticeHas("Beta asked for a new sign-in. Back on Alpha."), "the row says why: \(h.notice)")
-        h.check(h.claude.held == A && h.claude.chats(in: A).contains("local_one"), "rolled back to Alpha with its chats")
-        h.check(h.state("Beta") == .needsSignIn, "Beta Needs sign-in")
-        h.check(h.hasSavedLogin(A), "Alpha's saved login intact")
+        await h.run(until: { h.claude.held == C && !h.switchInFlight }, limit: 600)
+        h.check(h.noticeHas("Claude opened as Gamma, not Beta."), "the line says why: \(h.notice)")
+        await h.pass(10 * 60)
+        h.check(h.claude.held == C && h.state("Gamma") == .inUse && h.quits == 1, "Claude stays on Gamma, never quit to go back: \(h.claude.actions)")
+        h.check(h.noticeHas("Claude opened as Gamma, not Beta."), "the line stays while Claude isn't on Beta: \(h.notice)")
+        h.check(h.hasSavedLogin(A) && h.hasSavedLogin(B), "every saved login intact")
     },
     Scenario(pair: "(Any Mac, first launch nothing saved)", model: "first-run screen, then the held seat becomes the first row once settled") { h in
         h.make(); await h.tick()
@@ -1037,7 +1040,7 @@ enum ScenarioRun {
         var passed = 0, failed = 0, pending = 0, skipped = 0
         // One pair by its exact name (each.sh), else every pair whose name contains the argument.
         let only = CommandLine.arguments.dropFirst().first
-        let all = scenarios + bugScenarios + faultScenarios + gapScenarios + waitScenarios + holdScenarios + arrivalScenarios + quitScenarios + reviewFiveScenarios + reviewSixScenarios + reviewSevenScenarios + workScenarios
+        let all = scenarios + bugScenarios + faultScenarios + gapScenarios + waitScenarios + holdScenarios + arrivalScenarios + quitScenarios + reviewFiveScenarios + reviewSixScenarios + reviewSevenScenarios + workScenarios + menuTruthScenarios
         if only == "--list" { all.forEach { print($0.pair) }; exit(0) }
         let exact = all.contains { $0.pair == only }
         for s in all where only == nil || (exact ? s.pair == only : s.pair.contains(only!)) {

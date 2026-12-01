@@ -64,10 +64,20 @@ enum ClaudeCLI {
 
 // MARK: - Keychain
 
+/// A Claude Code login as its keychain item holds it. Claude Code empties both tokens when a
+/// renewal is refused.
 struct Credential: Decodable {
     let accessToken: String
+    /// Epoch milliseconds, as are both deadlines.
     let expiresAt: Double
+    let refreshToken: String?
     let refreshTokenExpiresAt: Double?
+
+    func signIn(now: Date) -> UsageSignIn {
+        UsageSignIn.of(accessToken: accessToken, expiresAt: Date(timeIntervalSince1970: expiresAt / 1000),
+                       refreshToken: refreshToken, refreshDeadline: refreshTokenExpiresAt.map { Date(timeIntervalSince1970: $0 / 1000) },
+                       now: now, margin: API.refreshMargin)
+    }
 }
 
 enum Keychain {
@@ -84,13 +94,27 @@ enum Keychain {
         return names
     }
 
+    /// What a keychain item holds of a Claude Code login.
+    enum Stored {
+        case login(Credential)
+        /// No item, or an item with no Claude login in it: nothing to read the seat with.
+        case none
+        /// The keychain didn't answer, as while it is locked: nothing is known.
+        case unknown
+    }
+
+    /// `security`'s exit status when no item has that name (errSecItemNotFound).
+    private static let notFound: Int32 = 44
+
     /// Read one login through /usr/bin/security, the tool Claude Code itself stores
     /// it with, so the item's existing access list applies and no prompt appears.
-    static func credential(service: String) async -> Credential? {
+    static func credential(service: String) async -> Stored {
         let res = await runProcess("/usr/bin/security", ["find-generic-password", "-s", service, "-w"])
-        guard res.status == 0 else { return nil }
+        if res.status == notFound { return .none }
+        guard res.status == 0 else { return .unknown }
         struct Wrapper: Decodable { let claudeAiOauth: Credential? }
-        return (try? JSONDecoder().decode(Wrapper.self, from: Data(res.out.utf8)))?.claudeAiOauth
+        guard let wrapper = try? JSONDecoder().decode(Wrapper.self, from: Data(res.out.utf8)) else { return .unknown }
+        return wrapper.claudeAiOauth.map(Stored.login) ?? .none
     }
 
     static func delete(service: String) async {
@@ -220,7 +244,10 @@ enum AccountState: Equatable {
     case ok(fiveHour: UsageWindow?, weekly: UsageWindow?)
     /// The usage service asked us to wait.
     case rateLimited(until: Date)
-    /// No login, a refused login, or a failed request: the last reading stays and goes stale.
+    /// The seat's Claude Code sign-in is gone: no login, tokens past renewal, or a token the usage
+    /// service refuses. Only signing in again reads it.
+    case signedOut
+    /// The keychain, the renewal or the request failed this time: the last reading stays and goes stale.
     case unreadable
 }
 
@@ -244,28 +271,46 @@ enum Usage {
         self.reader = reader
     }
 
-    /// Return a login with time left on its access token, renewing through the CLI if needed.
-    static func freshCredential(_ acct: AccountRecord) async -> Credential? {
-        if let cred = await Keychain.credential(service: acct.keychainService),
-           cred.expiresAt / 1000 - World.now().timeIntervalSince1970 > API.refreshMargin {
-            return cred
+    /// The seat's login with an access token to ask with, renewed through the CLI when it is due;
+    /// else what the read comes to without one.
+    private static func login(_ acct: AccountRecord) async -> Result<Credential, Unread> {
+        func stored() async -> Result<Credential, Unread> {
+            switch await Keychain.credential(service: acct.keychainService) {
+            case .login(let cred): return .success(cred)
+            case .none: return .failure(.signedOut)
+            case .unknown: return .failure(.unreadable)
+            }
+        }
+        let first = await stored()
+        guard case .success(let cred) = first else { return first }
+        switch cred.signIn(now: World.now()) {
+        case .usable: return .success(cred)
+        case .signedOut: return .failure(.signedOut)
+        case .renewable: break
         }
         // `auth status` only reads the stored login; `/usage` calls the API, which makes the CLI
         // renew the token and write the rotated refresh token back itself. It spends no model usage.
-        _ = await ClaudeCLI.run(configDir: acct.configURL, ["-p", "/usage", "--no-session-persistence"],
-                                timeout: 90)
-        return await Keychain.credential(service: acct.keychainService)
+        _ = await ClaudeCLI.run(configDir: acct.configURL, ["-p", "/usage", "--no-session-persistence"], timeout: 90)
+        let renewed = await stored()
+        guard case .success(let after) = renewed else { return renewed }
+        switch after.signIn(now: World.now()) {
+        case .usable: return .success(after)
+        case .signedOut: return .failure(.signedOut)
+        // Still renewable: the renewal didn't get through this time.
+        case .renewable: return .failure(.unreadable)
+        }
     }
+
+    /// A read that has no reading: `AccountState.signedOut` or `.unreadable`.
+    enum Unread: Error { case signedOut, unreadable }
 
     /// Usage snapshot for one account. Never throws, so one bad login can't blank the others.
     static func state(for acct: AccountRecord) async -> AccountState {
-        // Past the fixed deadline no renewal can succeed, so skip straight to asking.
-        if let stored = await Keychain.credential(service: acct.keychainService),
-           let deadline = stored.refreshTokenExpiresAt, deadline / 1000 < World.now().timeIntervalSince1970 {
-            return .unreadable
-        }
-        guard let cred = await freshCredential(acct) else {
-            return .unreadable
+        let cred: Credential
+        switch await login(acct) {
+        case .success(let c): cred = c
+        case .failure(.signedOut): return .signedOut
+        case .failure(.unreadable): return .unreadable
         }
         var req = URLRequest(url: API.usage, timeoutInterval: 15)
         req.setValue("Bearer " + cred.accessToken, forHTTPHeaderField: "Authorization")
@@ -277,6 +322,8 @@ enum Usage {
                 let wait = ((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")).flatMap(Double.init) ?? 300
                 return .rateLimited(until: World.now().addingTimeInterval(wait))
             }
+            // The service no longer takes this token: revoked, or its sign-in ended.
+            if code == 401 { return .signedOut }
             guard code == 200, let body = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .unreadable }
             return .ok(fiveHour: UsageWindow(body["five_hour"]), weekly: UsageWindow(body["seven_day"]))
         } catch {
@@ -735,6 +782,9 @@ struct SwitchOutcome: Equatable {
     var quitStopped: QuitStop?
     /// The journal stays and waits on Claude: to open, to confirm the switch, or to close, to undo it.
     var parked = false
+    /// A switch by hand ended with Claude launched but not on the target, left to the person
+    /// (`SwitchJournal.Kind.byHand`): nothing resumes, and its line stays until Claude names the target.
+    var handedOver = false
     /// The chats this switch set out to resume. One that did not confirm hands them back, so they
     /// travel on to the next try.
     var resume: Set<String> = []
@@ -779,7 +829,14 @@ struct SwitchLock {
 /// The switch in progress, written before each of its steps (F7). It is the only state that
 /// survives the app stopping mid-switch: recovery reads it and finishes or undoes the switch.
 struct SwitchJournal: Codable, Equatable {
-    enum Kind: String, Codable { case manual, auto, setUp }
+    enum Kind: String, Codable {
+        case manual, auto, setUp
+        /// The person started it by clicking a row. Once Claude is launched, such a switch is theirs:
+        /// it ends as soon as Claude names the seat or leaves them to sign in, and it never quits
+        /// Claude again to go back. Only an automatic switch, with nobody there, checks the seat
+        /// holds and goes back when it doesn't.
+        var byHand: Bool { self != .auto }
+    }
     /// The steps in order. Before `load` an interrupted switch is undone; from `load` on it is finished.
     enum Step: Int, Codable, Comparable {
         case quit, save, move, load, launch, confirm
@@ -1091,10 +1148,14 @@ enum Switch {
         return await confirm(&j, r, progress: progress)
     }
 
-    /// Claude is running from the load on. A switch is undone. A recovery reads what Claude holds,
-    /// as when it finds Claude running there at its start (`recover`): the target confirms it.
+    /// Claude is running from the load on. A switch is undone, unless the target's login is
+    /// already loaded and the person started it: Claude then opened on the seat they chose. A
+    /// recovery reads what Claude holds, as when it finds Claude running there at its start
+    /// (`recover`): the target confirms it.
     private static func opened(_ j: inout SwitchJournal, _ r: Request, progress: @escaping Progress) async -> SwitchOutcome {
-        guard r.recovered else { return await rolledBack(&j, r, "Claude was opened during the switch.", progress: progress) }
+        guard r.recovered || (j.kind.byHand && j.step >= .launch) else {
+            return await rolledBack(&j, r, "Claude was opened during the switch.", progress: progress)
+        }
         j.step = .confirm
         return await confirm(&j, r, progress: progress)
     }
@@ -1117,9 +1178,11 @@ enum Switch {
 
     enum Verdict: Equatable { case confirmed, waiting, refused, other(Identity?) }
 
-    /// What Claude logged since the launch (`events` holds only those lines): it holds the target
-    /// settled, refused it, named another pair, or hasn't decided yet. A Set Up waits through a
-    /// sign-out; a switch reads one as the target's login refused.
+    /// What Claude logged since the launch (`events` holds only those lines): it holds the target,
+    /// refused it, named another pair, or hasn't decided yet. An automatic switch needs the hold
+    /// settled, since Claude can refuse a sign-in seconds after naming it; a switch by hand is
+    /// confirmed at the name, and what Claude does after is the person's to see. A Set Up waits
+    /// through a sign-out; a switch reads one as the target's login refused.
     static func verdict(_ events: ClaudeEvents, to: Identity, kind: SwitchJournal.Kind, running: Bool, now: Date) -> Verdict {
         for (i, e) in events.events.enumerated() {
             switch e.event {
@@ -1134,17 +1197,21 @@ enum Switch {
             default: continue
             }
         }
-        if running, let hold = events.hold, to.matches(hold.seat), hold.settled(at: now) { return .confirmed }
+        if running, let hold = events.hold, to.matches(hold.seat), kind.byHand || hold.settled(at: now) { return .confirmed }
         return .waiting
     }
 
-    /// Wait for Claude to hold the target settled (section 6, step 6). Waits are measured against
-    /// the facts: an expired wait reads the log once more, and while Claude is closed it parks.
+    /// Wait for Claude to hold the target (section 6, step 6): settled for an automatic switch, named
+    /// for one by hand. Waits are measured against the facts: an expired wait reads the log once
+    /// more, and while Claude is closed it parks. A switch by hand that doesn't land on the target
+    /// leaves Claude as it is for the person; an automatic one goes back.
     private static func confirm(_ j: inout SwitchJournal, _ r: Request, progress: @escaping Progress) async -> SwitchOutcome {
         await World.claude.willStep("confirm")
+        // Set Up opened Claude at its sign-in page: the rest is the person's.
+        if j.kind == .setUp { return handedOver(j, "Sign in to \(r.name(j.to)) in Claude.") }
         let launch = j.launchedAt ?? World.now()
-        let deadline = launch.addingTimeInterval(j.kind == .setUp ? Limits.setUpConfirmWait : Limits.confirmWait)
-        progress(j.kind == .setUp ? "Sign in to \(r.name(j.to)) in Claude." : "Waiting for Claude to open as \(r.name(j.to))…")
+        let deadline = launch.addingTimeInterval(Limits.confirmWait)
+        progress("Waiting for Claude to open as \(r.name(j.to))…")
         // Only what Claude logs after the launch counts, each line timed by when the app saw it.
         var log = LogReader(from: j.logMark ?? ClaudeApp.startMark())
         while true {
@@ -1157,13 +1224,11 @@ enum Switch {
             case .confirmed:
                 SwitchJournal.clear()
                 pruneBackups()
-                return SwitchOutcome(ok: true, text: j.kind == .setUp ? "Set up \(r.name(j.to))." : "Switched to \(r.name(j.to)).")
+                return SwitchOutcome(ok: true, text: "Switched to \(r.name(j.to)).")
             case .refused:
-                return await rolledBack(&j, r, "\(r.name(j.to)) asked for a new sign-in.", progress: progress)
+                return await missed(&j, r, "\(r.name(j.to)) asked for a new sign-in.", progress: progress)
             case .other(let seen):
-                let what = j.kind == .setUp ? "Claude signed in as \(r.name(seen)), not \(r.name(j.to))."
-                                            : "Claude opened as \(r.name(seen)), not \(r.name(j.to))."
-                return await rolledBack(&j, r, what, progress: progress)
+                return await missed(&j, r, "Claude opened as \(r.name(seen)), not \(r.name(j.to)).", progress: progress)
             case .waiting:
                 // Once Claude names the target, it gets the time to settle on it.
                 if now >= deadline, !named || !running {
@@ -1173,15 +1238,29 @@ enum Switch {
                         return SwitchOutcome(ok: false, text: "Open Claude to finish switching to \(r.name(j.to)).", parked: true)
                     }
                     // Claude ran the whole wait and named nobody: its log lacks the line the app reads.
-                    // A Set Up's wait is the person's to sign in, so a silent one says nothing.
-                    if j.kind != .setUp, !events.events.contains(where: { e in
+                    if !events.events.contains(where: { e in
                         if case .named = e.event { return true } else { return false }
                     }) { ShapeMisses.missed(.namedLine, since: launch) }
-                    return await rolledBack(&j, r, "\(r.name(j.to)) didn't open in time.", progress: progress)
+                    return await missed(&j, r, "\(r.name(j.to)) didn't open in time.", progress: progress)
                 }
             }
             await World.sleep(1)
         }
+    }
+
+    /// Claude didn't land on the target. An automatic switch goes back; a switch by hand leaves
+    /// Claude as it is, for the person to finish.
+    private static func missed(_ j: inout SwitchJournal, _ r: Request, _ why: String, progress: @escaping Progress) async -> SwitchOutcome {
+        j.kind.byHand ? handedOver(j, why) : await rolledBack(&j, r, why, progress: progress)
+    }
+
+    /// A switch by hand ends with Claude launched and left as it stands: on the target's sign-in
+    /// page, or wherever Claude went. Nothing is quit or put back; the chats stay with the target,
+    /// where they show once Claude is on it.
+    private static func handedOver(_ j: SwitchJournal, _ line: String) -> SwitchOutcome {
+        SwitchJournal.clear()
+        pruneBackups()
+        return SwitchOutcome(ok: false, text: line, handedOver: true)
     }
 
     private static func rolledBack(_ j: inout SwitchJournal, _ r: Request, _ why: String, progress: @escaping Progress) async -> SwitchOutcome {
@@ -1574,9 +1653,12 @@ final class Store: ObservableObject {
     /// When this run of the app began: a run of readings never carries over from before it.
     private let launchedAt = World.now()
     private var switchingTo: SwitchFacts?
-    private var failure: String? { didSet { failureDetail = nil; failureHold = nil } }
+    private var failure: String? { didSet { failureDetail = nil; failureHold = nil; handedOver = nil } }
     /// The hold a failure that left Claude's prompt open was told in: that line goes once Claude quits or reopens.
     private var failureHold: String?
+    /// A switch by hand that left Claude as it stood: its target, and how many events Claude's log
+    /// held when its line was told. The line goes once Claude names the target after it.
+    private var handedOver: (at: Int, target: Identity)?
     /// The full sentence of `failure`, on hover, when its line is cut short.
     private var failureDetail: String?
     private var success: (text: String, until: Date)?
@@ -1730,6 +1812,9 @@ final class Store: ObservableObject {
         let read = log.events.events.count
         log.poll()
         if let h = failureHold, !running || log.events.hold?.key != h { failure = nil }
+        if let h = handedOver, log.events.events.dropFirst(h.at).contains(where: { e in
+            if case .named(let seat) = e.event { return h.target.matches(seat) } else { return false }
+        }) { failure = nil }
         ShapeMisses.clearNamed(seenIn: log.events)
         let rows = accounts.inMenuOrder.map(\.seat)
         for e in log.events.events.dropFirst(read) {
@@ -1748,6 +1833,7 @@ final class Store: ObservableObject {
         let now = World.now()
         guard running, switchingTo == nil, let hold = log.events.hold, hold.settled(at: now), savedHold != hold else { return }
         if accounts.isEmpty { addSeat(hold.seat) }
+        learnOrganization(of: hold.seat)
         guard accounts.contains(where: { $0.identity == hold.seat }),
               SwitchJournal.load() == nil, let lock = SwitchLock.acquire(newGeneration: false) else { return }
         defer { lock.release() }
@@ -1803,7 +1889,8 @@ final class Store: ObservableObject {
     }
 
     /// A reading replaces the seat's meters; a rate limit or a failed read keeps the last one,
-    /// which goes stale on its own.
+    /// which goes stale on its own. A seat found signed out keeps no meter: an old percent would
+    /// read as current, and the row asks for the sign-in instead.
     private func record(_ state: AccountState, for seat: Identity, at readAt: Date) {
         switch state {
         case .ok(let fh, let wk):
@@ -1812,12 +1899,15 @@ final class Store: ObservableObject {
                                      readAt: readAt)
             // A run carries on only from a reading of this run of the app since the Mac last woke:
             // after the app was quit or the Mac slept, the run starts again here.
-            if let last = meters[seat], let lastAt = last.readAt, lastAt >= launchedAt, last.wokeSince == nil,
+            if let last = meters[seat], let lastAt = last.readAt, lastAt >= launchedAt, last.wokeSince == nil, !last.signedOut,
                last.showsFull == reading.showsFull { reading.since = last.runSince }
             meters[seat] = reading
             retryAt[seat] = nil
         case .rateLimited(let until):
             retryAt[seat] = until
+        case .signedOut:
+            meters[seat] = SeatMeters(readAt: readAt, signedOut: true)
+            retryAt[seat] = nil
         case .unreadable:
             break
         }
@@ -1962,11 +2052,12 @@ final class Store: ObservableObject {
         save(accounts + [record])
     }
 
-    /// A Set Up of a row whose organization was unknown confirmed: the row takes the organization
-    /// of the pair Claude holds (13a.4), unless that pair is already a row of its own.
-    private func learnOrganization(of target: Identity) {
-        guard let held = log.events.hold?.seat, target.matches(held), !accounts.contains(where: { $0.identity == held }),
-              let i = accounts.firstIndex(where: { $0.seat == target }) else { return }
+    /// Claude holds a pair settled whose account has one row with no organization yet: that row
+    /// takes the organization (13a.4), unless the pair is already a row of its own. Set Up on such
+    /// a row ends at Claude's sign-in page, and this fills it in once the person has signed in.
+    private func learnOrganization(of held: Identity) {
+        guard !accounts.contains(where: { $0.identity == held }), let row = accounts.row(for: held), row.orgUuid == nil,
+              let i = accounts.firstIndex(where: { $0.id == row.id }) else { return }
         var all = accounts
         all[i].orgUuid = held.org
         save(all)
@@ -2029,7 +2120,7 @@ final class Store: ObservableObject {
         save(AccountStore.load().filter { $0.id != row.id })
         Task {
             _ = await ClaudeCLI.run(configDir: row.configURL, ["auth", "logout"])
-            if await Keychain.credential(service: row.keychainService) != nil { await Keychain.delete(service: row.keychainService) }
+            await Keychain.delete(service: row.keychainService)
             try? FileManager.default.removeItem(at: row.configURL)
         }
     }
@@ -2169,7 +2260,6 @@ final class Store: ObservableObject {
         switchingTo = nil
         noteUntil = nil
         observe()
-        if outcome.ok, !outcome.parked, let target, target.orgUnknown { learnOrganization(of: target) }
         Diagnostics.record(.switchEnded, ["state": Diagnostics.outcomeName(outcome),
                                           "to": target.flatMap { t in accounts.firstIndex { $0.seat == t } } ?? -1])
         // The person's own switch lands on a new hold, so nothing Claude stopped before it counts
@@ -2193,6 +2283,7 @@ final class Store: ObservableObject {
             } else {
                 failure = full
             }
+            if outcome.handedOver, let target { handedOver = (log.events.events.count, target) }
         }
         publish()
     }
@@ -2321,7 +2412,7 @@ enum Diagnostics {
 
     /// The outcome of a switch as one state name.
     static func outcomeName(_ o: SwitchOutcome) -> String {
-        o.parked ? "parked" : o.ok ? "done" : "undone"
+        o.parked ? "parked" : o.ok ? "done" : o.handedOver ? "handedOver" : "undone"
     }
 
     /// Append one line. A failed write is dropped: diagnostics never stop the app.
