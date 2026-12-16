@@ -37,6 +37,8 @@ protocol ClaudeWorld: Sendable {
     func requestQuit(_ pid: pid_t) async
     /// Open Claude.
     func launch() async
+    /// Open Claude without bringing it in front of what the person is doing (Keep Claude Open).
+    func launchInBackground() async
     /// Open a claude:// link, which shows a chat in Claude's window.
     func open(link: String) async
     /// This app may use Accessibility.
@@ -64,6 +66,7 @@ extension ClaudeWorld {
     /// A stand-in Claude is installed unless its test says otherwise.
     var installed: Bool { true }
     func willStep(_ step: String) async {}
+    func launchInBackground() async { await launch() }
 }
 
 /// The time the app reads and waits on. Tests advance a virtual one instead of sleeping.
@@ -197,6 +200,9 @@ struct RealClaudeWorld: ClaudeWorld {
     }
 
     func launch() async { _ = await runProcess("/usr/bin/open", ["-b", bundleId]) }
+
+    /// `open -g` launches the app without bringing it to the foreground.
+    func launchInBackground() async { _ = await runProcess("/usr/bin/open", ["-g", "-b", bundleId]) }
 
     func open(link: String) async { _ = await runProcess("/usr/bin/open", [link]) }
 

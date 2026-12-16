@@ -1456,22 +1456,30 @@ struct PairFile<Value: Codable> {
 /// never reads.
 struct SwitchMemory: Codable, Equatable {
     var lastAutoSwitch: Date?
+    /// Keep Claude Open's reopens inside its guard's window, oldest first, and the last one for
+    /// the menu, so a relaunch of the app lifts neither the guard nor the line.
+    var claudeReopens: [Date] = []
+    var lastClaudeReopen: Date?
 
-    private enum CodingKeys: String, CodingKey { case lastAutoSwitch }
+    private enum CodingKeys: String, CodingKey { case lastAutoSwitch, claudeReopens, lastClaudeReopen }
 
     init() {}
 
     init(from decoder: Decoder) throws {
-        lastAutoSwitch = try? decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(Date.self, forKey: .lastAutoSwitch)
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        lastAutoSwitch = try? c?.decodeIfPresent(Date.self, forKey: .lastAutoSwitch)
+        claudeReopens = ((try? c?.decodeIfPresent([Date].self, forKey: .claudeReopens)) ?? nil) ?? []
+        lastClaudeReopen = try? c?.decodeIfPresent(Date.self, forKey: .lastClaudeReopen)
     }
 
     private static var url: URL { Paths.stateDir.appendingPathComponent("switch-memory.json") }
 
-    /// The memory on disk. An automatic switch "later than now" is a clock set back: it reads as
-    /// none, so the spacing can never hold for longer than it is.
+    /// The memory on disk. An automatic switch or a reopen "later than now" is a clock set back:
+    /// it reads as none, so neither the spacing nor the guard can hold for longer than it is.
     static func load(now: Date = World.now()) -> SwitchMemory {
         var m = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? SwitchMemory()
         if let last = m.lastAutoSwitch, last > now { m.lastAutoSwitch = nil }
+        m.claudeReopens = KeepOpen.kept(m.claudeReopens, now: now)
         return m
     }
 
@@ -1620,6 +1628,8 @@ final class Store: ObservableObject {
     @Published var signInTarget: Seat?
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     @Published var settings = AppSettings.load() { didSet { settings.save() } }
+    /// Keep Claude Open's line in the menu: the last reopen, or the guard holding.
+    @Published private(set) var keepOpenStatus: String?
 
     /// How often the app runs `tick()`. Each step it runs has its own schedule; this only sets
     /// how soon a due step is noticed.
@@ -1676,6 +1686,10 @@ final class Store: ObservableObject {
     private var wokeAt: Date?
     /// What the diagnostics file last recorded, so each publish logs only what changed.
     private var logged: Diagnostics.Snapshot?
+    /// Since when Keep Claude Open has seen Claude closed with no switch running, and until when
+    /// its guard holds, so the guard is logged and told once.
+    private var closedSince: Date?
+    private var keepOpenPaused: Date?
 
     init() {
         SavedLogins.adopt(accounts)
@@ -1798,6 +1812,7 @@ final class Store: ObservableObject {
         await readDueMeters()
         publish()
         await decide()
+        await keepClaudeOpen()
         publish()
     }
 
@@ -1983,6 +1998,55 @@ final class Store: ObservableObject {
             resumeEnded(await Switch.resume(moved, progress: { _ in }))
             publish()
         }
+    }
+
+    // MARK: Keep Claude Open
+
+    /// Reopen Claude, without taking focus, once it has been closed for KeepOpen.closedFor with no
+    /// switch running anywhere: in this app, in its journal, or under the switch lock, which the
+    /// command line takes too. A journal parked until Claude opens is not in the way.
+    private func keepClaudeOpen() async {
+        let now = World.now()
+        let lock = settings.keepClaudeOpen && !running ? SwitchLock.acquire(newGeneration: false) : nil
+        defer { lock?.release() }
+        let switching = switchTask != nil || switchingTo != nil || SwitchJournal.load().map { !$0.parked } == true
+            || (settings.keepClaudeOpen && !running && lock == nil)
+        if running || switching { closedSince = nil } else if closedSince == nil { closedSince = now }
+        memory.claudeReopens = KeepOpen.kept(memory.claudeReopens, now: now)
+        let decision = KeepOpen.decide(KeepOpen.Facts(on: settings.keepClaudeOpen, installed: World.claude.installed,
+                                                      running: running, switching: switching,
+                                                      closedSince: closedSince, reopens: memory.claudeReopens), now: now)
+        switch decision {
+        case .reopen:
+            let closedFor = Int(now.timeIntervalSince(closedSince ?? now))
+            await World.claude.launchInBackground()
+            memory.claudeReopens.append(now)
+            memory.lastClaudeReopen = now
+            closedSince = nil
+            keepOpenPaused = nil
+            Diagnostics.record(.keepOpen, ["closedFor": closedFor, "reopensThisHour": memory.claudeReopens.count])
+        case .paused(let until):
+            if keepOpenPaused == nil {
+                Diagnostics.record(.keepOpenStopped, ["until": ISO8601DateFormatter().string(from: until)])
+                World.claude.notify(title: "Claude keeps closing",
+                                    body: "Claude Accounts reopened it \(KeepOpen.maxReopens) times in an hour, so it leaves Claude closed until \(ClockText.time(until, now: now)).")
+            }
+            keepOpenPaused = until
+        case .idle, .switching, .waiting:
+            keepOpenPaused = nil
+        }
+        keepOpenStatus = KeepOpen.status(on: settings.keepClaudeOpen, paused: keepOpenPaused,
+                                         lastReopen: memory.lastClaudeReopen, now: now)
+    }
+
+    /// Turn Keep Claude Open on or off. Turning it on is the person at the Mac, so it also clears
+    /// the guard: they have seen why Claude kept closing.
+    func setKeepClaudeOpen(_ on: Bool) {
+        settings.keepClaudeOpen = on
+        if on { memory.claudeReopens = [] }
+        closedSince = nil
+        keepOpenPaused = nil
+        Task { await tick() }
     }
 
     /// Turn Auto-Switch on or off. Turning it on is a click by the person at the Mac, so this is
@@ -2335,7 +2399,7 @@ final class Store: ObservableObject {
 /// when) explain a switch that didn't come. It never holds names, emails, ids or tokens, and it
 /// never leaves the Mac. Only the values typed here can be written, so nothing else can slip in.
 enum Diagnostics {
-    enum Kind: String { case claude, hold, seat, decision, switchStarted, switchEnded, woke, shape, quitLook, stop, meters, resumeList, resumeChat }
+    enum Kind: String { case claude, hold, seat, decision, switchStarted, switchEnded, woke, shape, quitLook, stop, meters, resumeList, resumeChat, keepOpen, keepOpenStopped }
 
     /// What the app showed at one publish: the parts whose changes are logged.
     struct Snapshot: Equatable {

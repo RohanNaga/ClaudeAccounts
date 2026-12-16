@@ -22,6 +22,7 @@ struct RulesTests {
         upgrade()
         meters()
         settings()
+        keepOpen()
         resume()
         notices()
         print(failures == 0 ? "All \(count) checks passed." : "\(failures) of \(count) checks failed.")
@@ -373,6 +374,59 @@ struct RulesTests {
         menu.keepMenuState(for: [kept, Identity(account: "acct", org: "personal")])
         check(menu.expanded == [kept] && menu.collapsed == ["acct"],
               "a seat or account no longer in the menu is forgotten, the rest kept: \(menu.expanded), \(menu.collapsed)")
+    }
+
+    // MARK: Keep Claude Open
+
+    static func keepOpen() {
+        // The setting: off by default, off for a settings file from before it, and remembered.
+        func decode(_ json: String) -> AppSettings? { try? JSONDecoder().decode(AppSettings.self, from: Data(json.utf8)) }
+        check(!AppSettings().keepClaudeOpen && decode(#"{"autoSwitch":true}"#)?.keepClaudeOpen == false,
+              "Keep Claude Open is off by default and for a settings file from before it")
+        var on = AppSettings()
+        on.keepClaudeOpen = true
+        check((try? JSONEncoder().encode(on)).flatMap { try? JSONDecoder().decode(AppSettings.self, from: $0) }?.keepClaudeOpen == true,
+              "turned on, it stays on across launches")
+
+        check(KeepOpen.closedFor == 60 && KeepOpen.maxReopens == 5 && KeepOpen.window == 3600,
+              "Claude is reopened after a minute closed, at most 5 times an hour")
+
+        let t0 = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        func at(_ s: TimeInterval) -> Date { t0.addingTimeInterval(s) }
+        let closed = KeepOpen.Facts(on: true, installed: true, running: false, switching: false, closedSince: t0, reopens: [])
+        func decide(_ change: (inout KeepOpen.Facts) -> Void = { _ in }, now: TimeInterval) -> KeepOpen.Decision {
+            var k = closed; change(&k); return KeepOpen.decide(k, now: at(now))
+        }
+
+        check(decide(now: 61) == .reopen, "closed for more than a minute: reopen")
+        check(decide(now: 60) == .waiting(until: at(60)) && decide(now: 5) == .waiting(until: at(60)),
+              "closed for a minute or less: wait until the minute is up")
+        check(decide({ $0.closedSince = nil }, now: 500) == .waiting(until: at(560)),
+              "a Claude just seen running or switching counts as closed from now")
+        check(decide({ $0.on = false }, now: 600) == .idle, "the setting off: never reopens")
+        check(decide({ $0.running = true }, now: 600) == .idle, "Claude running: nothing to do")
+        check(decide({ $0.installed = false }, now: 600) == .idle, "Claude not on this Mac: nothing to open")
+        check(decide({ $0.switching = true }, now: 600) == .switching, "a switch owns Claude's process, however long it is closed")
+
+        // The crash-loop guard: five reopens inside an hour hold off a sixth until the oldest is an hour old.
+        let five = [at(-3000), at(-2000), at(-1000), at(-500), at(-100)]
+        check(decide({ $0.reopens = five }, now: 61) == .paused(until: at(600)),
+              "five reopens in the last hour: stopped until the oldest is an hour old")
+        check(decide({ $0.reopens = five }, now: 601) == .reopen, "then it reopens again")
+        check(decide({ $0.reopens = Array(five.dropFirst()) }, now: 61) == .reopen, "four in the hour: reopen")
+        check(decide({ $0.reopens = [at(-4000)] + five.dropFirst() }, now: 61) == .reopen, "a reopen over an hour old doesn't count")
+        check(decide({ $0.reopens = five; $0.running = true }, now: 61) == .idle, "the guard says nothing while Claude runs")
+        check(KeepOpen.kept([at(-4000), at(-10), at(30)], now: at(0)) == [at(-10)],
+              "only reopens inside the hour are kept, and none from a clock set back")
+
+        // The menu's line.
+        check(KeepOpen.status(on: false, paused: at(600), lastReopen: at(-10), now: at(0)) == nil, "off: no line")
+        check(KeepOpen.status(on: true, paused: nil, lastReopen: nil, now: at(0)) == nil, "on, never reopened: no line")
+        check(KeepOpen.status(on: true, paused: nil, lastReopen: at(-10), now: at(0))?.hasPrefix("Last reopened Claude: ") == true,
+              "on: the last reopen's time")
+        check(KeepOpen.status(on: true, paused: at(600), lastReopen: at(-10), now: at(0))?
+                .hasPrefix("Stopped: Claude closed 5 times in an hour. Tries again at ") == true,
+              "the guard holding: says it stopped, and when it tries again")
     }
 
     // MARK: Resume

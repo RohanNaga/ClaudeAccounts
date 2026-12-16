@@ -321,7 +321,7 @@ connections as usual.
 | Where | What | When |
 |---|---|---|
 | `~/Library/Application Support/ClaudeAccounts` | Everything the app keeps: `accounts.json`, settings, each seat's Claude Code login folder, saved Claude logins, meter readings, the switch journal, backups, `resume.log`, and `diagnostics.jsonl` | Always |
-| `diagnostics.jsonl` | One line per change of Claude's state, a seat's state or the automatic decision, each switch's start and end, each limit stop as it arrives (whether Claude had held the seat a minute), and each new run of the seat in use's readings (full or not, and since when, or that its usage sign-in has expired), with times, state names and row numbers only; and while a switch waits for Claude to quit, each look at Claude's windows that differs from the last or takes a second or more, with its time in milliseconds, window roles and button titles; at each switch's quit, how many chats are on its resume list for each reason (stopped for the limit, cut off by the quit, background tasks working, carried from an overtaken resume) and how many marks from an earlier quit it refused, then one line per chat with that reason and how its resume ended. No names, emails, ids, tokens, window titles or chat content. It rotates at 4 MB | Always |
+| `diagnostics.jsonl` | One line per change of Claude's state, a seat's state or the automatic decision, each switch's start and end, each limit stop as it arrives (whether Claude had held the seat a minute), and each new run of the seat in use's readings (full or not, and since when, or that its usage sign-in has expired), with times, state names and row numbers only; and while a switch waits for Claude to quit, each look at Claude's windows that differs from the last or takes a second or more, with its time in milliseconds, window roles and button titles; each time Keep Claude Open reopens Claude, how long it was closed and how many reopens are in the last hour, and when its guard stops it; at each switch's quit, how many chats are on its resume list for each reason (stopped for the limit, cut off by the quit, background tasks working, carried from an overtaken resume) and how many marks from an earlier quit it refused, then one line per chat with that reason and how its resume ended. No names, emails, ids, tokens, window titles or chat content. It rotates at 4 MB | Always |
 | Login keychain | One `Claude Code-credentials-<hash>` item per seat, written by Claude Code. The app reads its token for the usage service | Always |
 | `~/Library/Application Support/Claude` | The claude.ai cookie rows, three keys in `config.json`, and chat records in `claude-code-sessions` | Written only during a switch, with Claude quit. Read to save the seat in use's login once Claude has stayed on it for a minute |
 | `~/Library/Logs/Claude/main.log` | Read only: which seat Claude is on and since when, refused sign-ins, chats stopped at a limit, and turns that ended | Always |
@@ -353,7 +353,15 @@ is never taller than the screen, and it opens on the seat in use.
   again…** and **Remove…**.
 - The title's `···` menu has **Add Account…**, **Menu Bar Shows**, **Gauge
   Tracks** (5-hour or weekly limit), **Auto-Switch When Out**, **Switch Order**,
-  **Open at Login** and **Quit Claude Accounts**.
+  **Keep Claude Open**, **Open at Login** and **Quit Claude Accounts**.
+- **Keep Claude Open** is off until you turn it on. It is for a Mac nobody
+  watches: when Claude has been closed for more than a minute, quit or crashed,
+  the app opens it again in the background, without taking focus. It never
+  opens Claude while a switch is running, and the minute starts again when a
+  switch ends. After 5 reopens in an hour it stops until the first of them is
+  an hour old, and says so under the setting with the time it tries again, and
+  in one notification. Otherwise the line under the setting shows the last
+  reopen. Turning the setting off and on again clears the count.
 
 ## Command line
 
