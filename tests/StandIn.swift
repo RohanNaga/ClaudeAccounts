@@ -456,6 +456,12 @@ final class StandInClaude: ClaudeWorld, @unchecked Sendable {
         start()
     }
 
+    /// Keep Claude Open's launch: recorded on its own, then the same launch.
+    func launchInBackground() async {
+        did("launch in background")
+        await launch()
+    }
+
     func open(link: String) async { did("open \(link)") }
     /// When each chat link was opened, on the virtual clock.
     var opened: [Date] { lock.withLock { timeline.filter { $0.what.hasPrefix("open ") }.map(\.at) } }

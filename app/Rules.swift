@@ -306,6 +306,8 @@ struct AppSettings: Codable, Equatable {
     /// Switch by itself when the account in use runs out of usage.
     var autoSwitch = true
     var switchOrder: SwitchOrder = .topToBottom
+    /// Reopen Claude when it has been closed a while (KeepOpen). Off until the person turns it on.
+    var keepClaudeOpen = false
     /// Accounts whose organizations the menu folds under the account's name. Empty at first, so
     /// every organization shows.
     var collapsed: Set<String> = []
@@ -321,6 +323,7 @@ struct AppSettings: Codable, Equatable {
         metric = try c.decodeIfPresent(UsageMetric.self, forKey: .metric) ?? .fiveHour
         autoSwitch = try c.decodeIfPresent(Bool.self, forKey: .autoSwitch) ?? true
         switchOrder = try c.decodeIfPresent(SwitchOrder.self, forKey: .switchOrder) ?? .topToBottom
+        keepClaudeOpen = try c.decodeIfPresent(Bool.self, forKey: .keepClaudeOpen) ?? false
         collapsed = try c.decodeIfPresent(Set<String>.self, forKey: .collapsed) ?? []
         expanded = try c.decodeIfPresent(Set<Identity>.self, forKey: .expanded) ?? []
     }
@@ -1384,6 +1387,70 @@ enum AppState {
 
 /// A time as the menu says it, in the person's own format, as short as it reads: "3:40 PM" today,
 /// "Thu 3:40 PM" within the week, "Dec 2" later. A reset on another day never reads as today's hour.
+/// Keep Claude open: on a Mac nobody watches, a Claude that quit or crashed stops every chat, and
+/// nothing opens it again. With the setting on, the app reopens Claude, without taking focus, once
+/// it has been closed for `closedFor`. A switch closes Claude on purpose, so the wait starts again
+/// when a switch ends. A Claude that keeps closing is reopened at most `maxReopens` times in any
+/// `window`, then left closed until the oldest of those reopens is a `window` old.
+enum KeepOpen {
+    /// Longer than a switch's own quit-to-launch gap and Claude's update restart.
+    static let closedFor: TimeInterval = 60
+    static let maxReopens = 5
+    static let window: TimeInterval = 60 * 60
+
+    /// What the app knows when it decides, all read fresh each tick.
+    struct Facts: Equatable {
+        var on = false
+        var installed = true
+        var running = false
+        /// A switch is running, or its journal waits for Claude to stay closed. A journal parked
+        /// until Claude opens does not count: opening Claude is what it waits for.
+        var switching = false
+        /// Since when the app has seen Claude closed with no switch running; nil when it saw it
+        /// running or switching last, which counts as closed from now.
+        var closedSince: Date?
+        /// When the app reopened Claude, oldest first.
+        var reopens: [Date] = []
+    }
+
+    enum Decision: Equatable {
+        /// The setting is off, Claude is not on this Mac, or Claude runs: nothing to do.
+        case idle
+        /// A switch owns Claude's process.
+        case switching
+        /// Claude is closed but not yet for `closedFor`; reopen at the date if it stays closed.
+        case waiting(until: Date)
+        case reopen
+        /// The crash-loop guard: `maxReopens` in the last `window`. Reopens again from the date.
+        case paused(until: Date)
+    }
+
+    static func decide(_ k: Facts, now: Date) -> Decision {
+        guard k.on, k.installed, !k.running else { return .idle }
+        guard !k.switching else { return .switching }
+        let due = (k.closedSince ?? now).addingTimeInterval(closedFor)
+        let recent = kept(k.reopens, now: now)
+        if recent.count >= maxReopens, let oldest = recent.min() {
+            return .paused(until: max(due, oldest.addingTimeInterval(window)))
+        }
+        return now > due ? .reopen : .waiting(until: due)
+    }
+
+    /// The reopens still inside the guard's window, so the list on disk never grows.
+    static func kept(_ reopens: [Date], now: Date) -> [Date] {
+        reopens.filter { now.timeIntervalSince($0) < window && $0 <= now }
+    }
+
+    /// The menu's line under the setting: the guard when it holds, else the last reopen.
+    static func status(on: Bool, paused: Date?, lastReopen: Date?, now: Date) -> String? {
+        guard on else { return nil }
+        if let until = paused {
+            return "Stopped: Claude closed \(maxReopens) times in an hour. Tries again at \(ClockText.time(until, now: now))."
+        }
+        return lastReopen.map { "Last reopened Claude: \(ClockText.time($0, now: now))" }
+    }
+}
+
 enum ClockText {
     static func time(_ date: Date, now: Date) -> String {
         let hour = DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .short)

@@ -368,6 +368,7 @@ struct MenuActions {
     var closeNotice: () -> Void = {}
     var refresh: () -> Void = {}
     var setAutoSwitch: (Bool) -> Void = { _ in }
+    var setKeepClaudeOpen: (Bool) -> Void = { _ in }
     var toggleOpenAtLogin: () -> Void = {}
     /// Colours every row of the seat's account.
     var recolor: (Seat, String) -> Void = { _, _ in }
@@ -389,6 +390,9 @@ struct MenuHeader {
     var display = MenuBarDisplay.gaugeNamePercent
     var metric = UsageMetric.fiveHour
     var switchOrder = SwitchOrder.topToBottom
+    var keepClaudeOpen = false
+    /// The last reopen, or the guard holding; nil while Keep Claude Open is off.
+    var keepOpenStatus: String?
 }
 
 /// What the person chose for how accounts look: colours, folded accounts, opened rows, and which
@@ -505,6 +509,9 @@ struct TitleMenuItems: View {
         Picker("Switch Order", selection: Binding(get: { header.switchOrder }, set: { actions.setSwitchOrder($0) })) {
             ForEach(SwitchOrder.allCases) { Text($0.title).tag($0) }
         }
+        Toggle("Keep Claude Open", isOn: Binding(get: { header.keepClaudeOpen }, set: { actions.setKeepClaudeOpen($0) }))
+            .help("When Claude has been closed for a minute, open it again in the background. At most \(KeepOpen.maxReopens) times an hour.")
+        if let status = header.keepOpenStatus { Text(status) }
         Toggle("Open at Login", isOn: Binding(get: { header.openAtLogin }, set: { _ in actions.toggleOpenAtLogin() }))
         Divider()
         Button("Quit Claude Accounts") { NSApp.terminate(nil) }.keyboardShortcut("q")
@@ -837,7 +844,8 @@ struct MenuContent: View {
                   header: MenuHeader(refreshing: store.loading, autoSwitch: store.settings.autoSwitch,
                                      openAtLogin: store.openAtLogin, updatedAt: store.lastUpdated,
                                      display: store.settings.display, metric: store.settings.metric,
-                                     switchOrder: store.settings.switchOrder),
+                                     switchOrder: store.settings.switchOrder,
+                                     keepClaudeOpen: store.settings.keepClaudeOpen, keepOpenStatus: store.keepOpenStatus),
                   looks: looks, actions: actions)
             .onAppear {
                 // The menu opens under its menu bar item, where the pointer is.
@@ -864,6 +872,7 @@ struct MenuContent: View {
                     },
                     notice: { store.noticeAction($0) }, closeNotice: { store.closeNotice() },
                     refresh: { store.refresh(manual: true) }, setAutoSwitch: { store.setAutoSwitch($0) },
+                    setKeepClaudeOpen: { store.setKeepClaudeOpen($0) },
                     toggleOpenAtLogin: { store.toggleOpenAtLogin() },
                     recolor: { store.recolor($0, $1) },
                     showOrganizations: { store.setShowsOrganizations(of: $0, $1) },
